@@ -192,6 +192,7 @@ def parse_multiple_subscription_files(uploaded_files, mailto: str) -> Tuple[List
 
     source_ids = set()
     issn_list = sorted(list(issns))
+    oa_key = get_secret("OPENALEX_API_KEY", "")
     for i in range(0, len(issn_list), 50):
         batch = issn_list[i:i+50]
         url = "https://api.openalex.org/sources"
@@ -200,6 +201,8 @@ def parse_multiple_subscription_files(uploaded_files, mailto: str) -> Tuple[List
             "per-page": 200,
             "mailto": mailto
         }
+        if oa_key:
+            params["api_key"] = oa_key
         try:
             resp = requests.get(url, params=params, timeout=20)
             if resp.status_code == 200:
@@ -216,13 +219,17 @@ def resolve_publisher_ids(publisher_names: List[str], mailto: str) -> Tuple[List
     resolved_ids = []
     resolved_names = []
     unmatched = []
+    oa_key = get_secret("OPENALEX_API_KEY", "")
     for pub_name in publisher_names:
         if not pub_name or not pub_name.strip():
             continue
         try:
+            params = {"search": pub_name.strip(), "per-page": 5, "mailto": mailto}
+            if oa_key:
+                params["api_key"] = oa_key
             resp = requests.get(
                 "https://api.openalex.org/publishers",
-                params={"search": pub_name.strip(), "per-page": 5, "mailto": mailto},
+                params=params,
                 timeout=15
             )
             if resp.status_code == 200:
@@ -250,6 +257,10 @@ def _query_openalex(search_query: str, filters: List[str], per_page: int, mailto
         "page": page,
         "mailto": mailto
     }
+    oa_key = get_secret("OPENALEX_API_KEY", "")
+    if oa_key:
+        params["api_key"] = oa_key
+
     for attempt in range(3):
         resp = requests.get(base_url, params=params, timeout=25)
         if resp.status_code == 200:
@@ -293,8 +304,10 @@ def _query_openalex(search_query: str, filters: List[str], per_page: int, mailto
                 })
             return cleaned
         elif resp.status_code == 429:
+            st.session_state["last_openalex_error"] = f"OpenAlex rate limit reached (HTTP 429): {resp.text[:180]}"
             time.sleep(2 ** attempt)
         else:
+            st.session_state["last_openalex_error"] = f"OpenAlex HTTP {resp.status_code}: {resp.text[:180]}"
             break
     return []
 
@@ -635,7 +648,6 @@ def build_clickable_infographic_pdf(
     pdf.set_auto_page_break(auto=True, margin=14)
     pdf.add_page()
 
-    # Hero Header Banner
     pdf.set_fill_color(20, 52, 92)
     pdf.rect(0, 0, 210, 44, style="F")
     pdf.set_xy(12, 8)
@@ -654,7 +666,6 @@ def build_clickable_infographic_pdf(
         pdf.set_text_color(230, 240, 255)
         pdf.cell(0, 5, _safe_latin1(custom_note[:115]), ln=True)
 
-    # KPI Summary Strip
     pdf.set_y(48)
     cards = [
         ("SUBSCRIBED PICKS", f"{len(subscribed_items)} Curated", (232, 242, 254), (20, 52, 92)),
@@ -702,7 +713,6 @@ def build_clickable_infographic_pdf(
             pdf.set_font("Helvetica", "B", 9.5)
             pdf.cell(145, 5, title_txt, link=target_link)
 
-            # Clickable Action Pill
             if target_link:
                 pdf.set_fill_color(*badge_rgb)
                 pdf.set_text_color(255, 255, 255)
@@ -729,7 +739,6 @@ def build_clickable_infographic_pdf(
     pdf.ln(2)
     render_section("OPEN ACCESS & FREE FULL-TEXT HIGHLIGHTS (CLICK ANY TITLE TO READ)", (22, 101, 52), oa_items)
 
-    # Footer Call-to-Action
     if portal_url:
         pdf.ln(3)
         pdf.set_fill_color(241, 245, 249)
@@ -886,6 +895,7 @@ subscribers_list = load_subscribers()
 secret_api_key = get_secret("GEMINI_API_KEY", "")
 admin_passcode = get_secret("ADMIN_PASSWORD", "admin123")
 mailto = get_secret("OPENALEX_EMAIL", "library@university.edu")
+openalex_api_key = get_secret("OPENALEX_API_KEY", "")
 default_portal_url = get_secret("PORTAL_URL", "")
 smtp_host = get_secret("SMTP_HOST", "smtp.gmail.com")
 smtp_port = int(get_secret("SMTP_PORT", "465"))
@@ -1054,7 +1064,6 @@ st.markdown(
     "automatically mapped to the exact **Syllabus / Curriculum Section**."
 )
 
-# Student Weekly Inbox Subscription Bar
 with st.expander("📬 Student Weekly Inbox Alert — Subscribe Your Course Syllabus to Your Email", expanded=False):
     st.caption(
         "Select your course uploaded by the library and enter your email address to receive one automated weekly email "
@@ -1294,6 +1303,8 @@ if st.button("🚀 Discover Articles & Book Chapters", type="primary", use_conta
         annotate_results_with_syllabus_sections(client, all_retrieved_items, courses_dict, selected_course)
 
     progress.empty()
+    if st.session_state.get("last_openalex_error"):
+        st.warning(st.session_state.pop("last_openalex_error"))
     st.session_state["portal_results"] = all_data
     st.session_state["result_title"] = result_title
     st.session_state["has_subs"] = bool(source_ids or issns or isbns)
@@ -1446,7 +1457,6 @@ if "portal_results" in st.session_state:
         inf_title = st.text_input("Infographic Headline", value=f"Curated Reading Bulletin: {result_title}", key="inf_title")
         inf_note = st.text_input("Librarian / Marketing Note (Optional)", value="Click any title or 'OPEN PAPER ->' button below to access full-text articles and book chapters.", key="inf_note")
 
-        # Gather top picks across loaded modules
         sub_pool, oa_pool = [], []
         for payload in results["subscribed"].values():
             sub_pool.extend(payload["articles"][:2] + payload["chapters"][:1])
