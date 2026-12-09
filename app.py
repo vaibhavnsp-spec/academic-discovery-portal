@@ -640,8 +640,7 @@ def build_clickable_infographic_pdf(
     bulletin_title: str,
     period_label: str,
     portal_url: str,
-    subscribed_items: List[dict],
-    oa_items: List[dict],
+    sections: List[Tuple[str, tuple, List[dict]]],
     custom_note: str = ""
 ) -> bytes:
     pdf = FPDF(orientation="P", unit="mm", format="A4")
@@ -666,10 +665,11 @@ def build_clickable_infographic_pdf(
         pdf.set_text_color(230, 240, 255)
         pdf.cell(0, 5, _safe_latin1(custom_note[:115]), ln=True)
 
+    total_featured = sum(len(items) for _, _, items in sections)
     pdf.set_y(48)
     cards = [
-        ("SUBSCRIBED PICKS", f"{len(subscribed_items)} Curated", (232, 242, 254), (20, 52, 92)),
-        ("OPEN ACCESS PICKS", f"{len(oa_items)} Free Full-Text", (232, 248, 238), (22, 101, 52)),
+        ("TOTAL CURATED READINGS", f"{total_featured} Direct Links", (232, 242, 254), (20, 52, 92)),
+        ("ACTIVE SECTIONS", f"{sum(1 for _, _, items in sections if items)} Categories", (232, 248, 238), (22, 101, 52)),
         ("DISCOVERY PORTAL", "Click to Search Live ->", (254, 243, 199), (146, 64, 14)),
     ]
     x_pos = 12
@@ -688,9 +688,11 @@ def build_clickable_infographic_pdf(
 
     pdf.set_y(69)
 
-    def render_section(heading: str, badge_rgb: tuple, items: List[dict]):
+    for heading, badge_rgb, items in sections:
         if not items:
-            return
+            continue
+        if pdf.get_y() > 250:
+            pdf.add_page()
         pdf.set_fill_color(*badge_rgb)
         pdf.set_text_color(255, 255, 255)
         pdf.set_font("Helvetica", "B", 10.5)
@@ -734,10 +736,7 @@ def build_clickable_infographic_pdf(
                 pdf.cell(180, 4.5, _safe_latin1(doi_display[:95]), link=target_link)
 
             pdf.set_y(y_start + 22)
-
-    render_section("INSTITUTIONAL SUBSCRIBED HIGHLIGHTS (CLICK ANY TITLE TO READ)", (20, 52, 92), subscribed_items)
-    pdf.ln(2)
-    render_section("OPEN ACCESS & FREE FULL-TEXT HIGHLIGHTS (CLICK ANY TITLE TO READ)", (22, 101, 52), oa_items)
+        pdf.ln(2)
 
     if portal_url:
         pdf.ln(3)
@@ -754,13 +753,10 @@ def build_clickable_html_bulletin(
     bulletin_title: str,
     period_label: str,
     portal_url: str,
-    subscribed_items: List[dict],
-    oa_items: List[dict],
+    sections: List[Tuple[str, str, List[dict]]],
     custom_note: str = ""
 ) -> str:
     def render_cards(items: List[dict], accent_hex: str) -> str:
-        if not items:
-            return "<p style='color:#64748b;font-size:13px;'>No items selected in this section.</p>"
         blocks = []
         for idx, it in enumerate(items, 1):
             link = it.get("url") or it.get("doi") or portal_url or "#"
@@ -780,6 +776,17 @@ def build_clickable_html_bulletin(
             """)
         return "\n".join(blocks)
 
+    sections_html = []
+    for heading, accent_hex, items in sections:
+        if not items:
+            continue
+        sections_html.append(f"""
+        <h3 style="color:{accent_hex};font-size:15px;border-bottom:2px solid #e2e8f0;padding-bottom:6px;margin-top:18px;">
+          {heading}
+        </h3>
+        {render_cards(items, accent_hex)}
+        """)
+
     note_html = f"<p style='margin:6px 0 0 0;font-size:13px;color:#dbeafe;'>{custom_note}</p>" if custom_note else ""
     cta_html = (
         f"<div style='text-align:center;margin-top:20px;'>"
@@ -797,15 +804,8 @@ def build_clickable_html_bulletin(
         <h2 style="margin:6px 0 0 0;font-size:21px;line-height:1.3;">{bulletin_title}</h2>
         {note_html}
       </div>
-      <div style="padding:20px 24px;">
-        <h3 style="color:#14345c;font-size:15px;border-bottom:2px solid #e2e8f0;padding-bottom:6px;margin-top:0;">
-          🏛️ Institutional Subscribed Highlights
-        </h3>
-        {render_cards(subscribed_items, "#14345c")}
-        <h3 style="color:#166534;font-size:15px;border-bottom:2px solid #e2e8f0;padding-bottom:6px;margin-top:20px;">
-          🔓 Open Access &amp; Free Full-Text Highlights
-        </h3>
-        {render_cards(oa_items, "#166534")}
+      <div style="padding:14px 24px 22px 24px;">
+        {''.join(sections_html)}
         {cta_html}
       </div>
     </div>
@@ -844,7 +844,7 @@ def generate_course_weekly_digest_html(
     isbns = catalog.get("isbns", [])
     from_date = (datetime.date.today() - datetime.timedelta(days=365)).isoformat()
 
-    sub_picks, oa_picks = [], []
+    sub_picks, oa_picks, global_picks = [], [], []
     seen_ids = set()
 
     for m in mods[:5]:
@@ -880,13 +880,34 @@ def generate_course_weekly_digest_html(
                 seen_ids.add(it["openalex_id"])
                 oa_picks.append(it)
 
+        g_arts, g_chaps, _ = fetch_25_articles_and_25_chapters(
+            search_query=m["query"],
+            student_level=student_level,
+            tier="whole_openalex",
+            source_ids=source_ids,
+            issns=issns,
+            isbns=isbns,
+            mailto=mailto,
+            from_date=from_date
+        )
+        for it in (g_arts[:1] + g_chaps[:1]):
+            if it["openalex_id"] not in seen_ids:
+                it["syllabus_section"] = m["label"]
+                seen_ids.add(it["openalex_id"])
+                global_picks.append(it)
+
+    digest_sections = [
+        ("🏛️ Institutional Subscribed Highlights", "#14345c", sub_picks[:6]),
+        ("🔓 Open Access & Free Full-Text Highlights", "#166534", oa_picks[:6]),
+        ("🌐 Global OpenAlex Research & Book Chapter Highlights", "#7c2d12", global_picks[:6]),
+    ]
+
     return build_clickable_html_bulletin(
         institute_name=institute_name,
         bulletin_title=f"Weekly Syllabus Digest: {course_name}",
         period_label=f"Automated Weekly Curriculum Alert ({student_level})",
         portal_url=portal_url,
-        subscribed_items=sub_picks[:6],
-        oa_items=oa_picks[:6],
+        sections=digest_sections,
         custom_note="Curated articles and book chapters mapped directly to your active course modules."
     )
 
@@ -1443,8 +1464,8 @@ if "portal_results" in st.session_state:
     with tab_infographic:
         st.subheader("🎨 Generate Clickable Marketing & Librarian Infographic Bulletin")
         st.markdown(
-            "Create a ready-to-forward **Clickable Infographic PDF** (for WhatsApp, Teams, LMS, and email attachments) "
-            "and an **HTML Email Bulletin** where every paper title and button opens directly in the reader's browser."
+            "Customize which content pools (**Subscribed**, **Open Access**, and/or **Whole OpenAlex**), "
+            "**Articles vs. Book Chapters**, and **how many items per section** appear in your clickable PDF and HTML email bulletin."
         )
         inf_c1, inf_c2, inf_c3 = st.columns([1.3, 1.0, 1.2])
         with inf_c1:
@@ -1454,25 +1475,80 @@ if "portal_results" in st.session_state:
         with inf_c3:
             inf_portal_link = st.text_input("Live Portal URL (for CTA button)", value=default_portal_url, placeholder="https://your-portal.streamlit.app", key="inf_url")
 
+        inf_opt1, inf_opt2, inf_opt3 = st.columns([1.4, 1.1, 0.9])
+        with inf_opt1:
+            selected_pools = st.multiselect(
+                "Content Pools to Include",
+                options=["Subscribed Holdings", "Open Access", "Whole OpenAlex (Global Catalog)"],
+                default=["Subscribed Holdings", "Open Access", "Whole OpenAlex (Global Catalog)"],
+                key="inf_pools"
+            )
+        with inf_opt2:
+            selected_formats = st.multiselect(
+                "Document Types to Feature",
+                options=["Research Articles", "Book Chapters"],
+                default=["Research Articles", "Book Chapters"],
+                key="inf_formats"
+            )
+        with inf_opt3:
+            items_per_sec = st.slider("Items per Section", min_value=2, max_value=15, value=5, key="inf_count")
+
         inf_title = st.text_input("Infographic Headline", value=f"Curated Reading Bulletin: {result_title}", key="inf_title")
         inf_note = st.text_input("Librarian / Marketing Note (Optional)", value="Click any title or 'OPEN PAPER ->' button below to access full-text articles and book chapters.", key="inf_note")
 
-        sub_pool, oa_pool = [], []
-        for payload in results["subscribed"].values():
-            sub_pool.extend(payload["articles"][:2] + payload["chapters"][:1])
-        for payload in results["open_access"].values():
-            oa_pool.extend(payload["articles"][:2] + payload["chapters"][:1])
+        def collect_pool_items(tier_key: str, want_articles: bool, want_chapters: bool, limit: int) -> List[dict]:
+            seen_ids = set()
+            art_list, chap_list = [], []
+            for payload in results[tier_key].values():
+                if want_articles:
+                    for it in payload["articles"]:
+                        if it["openalex_id"] not in seen_ids:
+                            seen_ids.add(it["openalex_id"])
+                            art_list.append(it)
+                if want_chapters:
+                    for it in payload["chapters"]:
+                        if it["openalex_id"] not in seen_ids:
+                            seen_ids.add(it["openalex_id"])
+                            chap_list.append(it)
+            if want_articles and want_chapters:
+                half = max(limit // 2, 1)
+                combined = art_list[:limit - half] + chap_list[:half]
+                if len(combined) < limit:
+                    for extra in (art_list + chap_list):
+                        if extra not in combined:
+                            combined.append(extra)
+                            if len(combined) >= limit:
+                                break
+                return combined[:limit]
+            return (art_list if want_articles else chap_list)[:limit]
 
-        sub_picks_inf = sub_pool[:5]
-        oa_picks_inf = oa_pool[:5]
+        want_art = "Research Articles" in selected_formats
+        want_chap = "Book Chapters" in selected_formats
+
+        pdf_sections = []
+        html_sections = []
+
+        if "Subscribed Holdings" in selected_pools:
+            sub_items = collect_pool_items("subscribed", want_art, want_chap, items_per_sec)
+            pdf_sections.append(("INSTITUTIONAL SUBSCRIBED HIGHLIGHTS", (20, 52, 92), sub_items))
+            html_sections.append(("🏛️ Institutional Subscribed Highlights", "#14345c", sub_items))
+
+        if "Open Access" in selected_pools:
+            oa_items = collect_pool_items("open_access", want_art, want_chap, items_per_sec)
+            pdf_sections.append(("OPEN ACCESS & FREE FULL-TEXT HIGHLIGHTS", (22, 101, 52), oa_items))
+            html_sections.append(("🔓 Open Access & Free Full-Text Highlights", "#166534", oa_items))
+
+        if "Whole OpenAlex (Global Catalog)" in selected_pools:
+            global_items = collect_pool_items("whole_openalex", want_art, want_chap, items_per_sec)
+            pdf_sections.append(("GLOBAL OPENALEX ARTICLES & BOOK CHAPTERS", (124, 45, 18), global_items))
+            html_sections.append(("🌐 Global OpenAlex Articles & Book Chapters", "#7c2d12", global_items))
 
         pdf_bytes = build_clickable_infographic_pdf(
             institute_name=inf_inst,
             bulletin_title=inf_title,
             period_label=inf_period,
             portal_url=inf_portal_link,
-            subscribed_items=sub_picks_inf,
-            oa_items=oa_picks_inf,
+            sections=pdf_sections,
             custom_note=inf_note
         )
         html_bulletin = build_clickable_html_bulletin(
@@ -1480,8 +1556,7 @@ if "portal_results" in st.session_state:
             bulletin_title=inf_title,
             period_label=inf_period,
             portal_url=inf_portal_link,
-            subscribed_items=sub_picks_inf,
-            oa_items=oa_picks_inf,
+            sections=html_sections,
             custom_note=inf_note
         )
 
@@ -1505,4 +1580,4 @@ if "portal_results" in st.session_state:
             )
 
         st.markdown("**Live Visual Preview (All Links Clickable):**")
-        st.components.v1.html(html_bulletin, height=620, scrolling=True)
+        st.components.v1.html(html_bulletin, height=680, scrolling=True)
