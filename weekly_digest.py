@@ -100,7 +100,6 @@ def main():
 
     from_date = (datetime.date.today() - datetime.timedelta(days=365)).isoformat()
     source_ids = catalog.get("source_ids", [])[:50]
-    isbns = catalog.get("isbns", [])[:50]
     inst_name = catalog.get("institute_name", "Institutional Library")
 
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=25) as server:
@@ -118,8 +117,7 @@ def main():
                             it["section"] = m["label"]
                             seen.add(it["id"])
                             sub_items.append(it)
-                if isbns:
-                    for it in fetch_top_items(m["query"], ["type:book-chapter|book", f"biblio.isbn:{'|'.join(isbns)}", f"from_publication_date:{from_date}"], mailto, oa_key)[:1]:
+                    for it in fetch_top_items(m["query"], ["type:book-chapter|book", f"primary_location.source.id:{'|'.join(source_ids)}", f"from_publication_date:{from_date}"], mailto, oa_key)[:1]:
                         if it["id"] not in seen:
                             it["section"] = m["label"]
                             seen.add(it["id"])
