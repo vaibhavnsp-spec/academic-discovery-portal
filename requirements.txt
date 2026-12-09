@@ -6,3 +6,4 @@ pandas
 openpyxl
 pypdf
 python-docx
+fpdf2
