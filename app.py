@@ -3,16 +3,20 @@ import io
 import re
 import json
 import time
+import smtplib
 import datetime
 import requests
 import pandas as pd
 import streamlit as st
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
 from typing import List, Literal, Tuple, Optional, Dict, Set
 from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
 from pypdf import PdfReader
 from docx import Document
+from fpdf import FPDF
 
 st.set_page_config(
     page_title="Academic Curriculum & Discovery Portal",
@@ -22,6 +26,7 @@ st.set_page_config(
 
 MODEL_ID = "gemini-3.5-flash-lite"
 CATALOG_FILE = "institute_catalog.json"
+SUBSCRIBERS_FILE = "student_subscribers.json"
 
 def get_secret(key_name: str, default: str = "") -> str:
     try:
@@ -58,6 +63,26 @@ def save_catalog(catalog: dict):
     try:
         with open(CATALOG_FILE, "w", encoding="utf-8") as f:
             json.dump(catalog, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+def load_subscribers() -> List[dict]:
+    if "student_subscribers" not in st.session_state:
+        if os.path.exists(SUBSCRIBERS_FILE):
+            try:
+                with open(SUBSCRIBERS_FILE, "r", encoding="utf-8") as f:
+                    st.session_state["student_subscribers"] = json.load(f)
+            except Exception:
+                st.session_state["student_subscribers"] = []
+        else:
+            st.session_state["student_subscribers"] = []
+    return st.session_state["student_subscribers"]
+
+def save_subscribers(subs: List[dict]):
+    st.session_state["student_subscribers"] = subs
+    try:
+        with open(SUBSCRIBERS_FILE, "w", encoding="utf-8") as f:
+            json.dump(subs, f, ensure_ascii=False, indent=2)
     except Exception:
         pass
 
@@ -329,22 +354,17 @@ def _fetch_chapters_with_transparent_fallback(
     mailto: str,
     page: int = 1
 ) -> Tuple[List[dict], int, int]:
-    """
-    Returns (chapters_list, exact_publisher_count, fallback_other_publisher_count).
-    """
     if not pub_filters or not publisher_names:
         items = _query_openalex(search_query, base_chap_filters, per_page, mailto, page=page)
         for it in items:
             it["publisher_match"] = "All Publishers"
         return items[:per_page], len(items[:per_page]), 0
 
-    # Stage 1A: Primary lookup via OpenAlex host_organization_lineage
     results = _query_openalex(search_query, base_chap_filters + pub_filters, per_page, mailto, page=page)
     for it in results:
         it["publisher_match"] = "Verified Requested Publisher"
     seen = {r["openalex_id"] for r in results}
 
-    # Stage 1B: Check raw_source_name for book imprints belonging to requested publishers
     for pub_name in publisher_names:
         if len(results) >= per_page:
             break
@@ -366,8 +386,6 @@ def _fetch_chapters_with_transparent_fallback(
     exact_count = len(results)
     fallback_count = 0
 
-    # Stage 2: If OpenAlex has fewer than per_page indexed chapters for the requested publishers,
-    # backfill remaining slots from other publishers and flag each row clearly.
     if len(results) < per_page:
         broad_items = _query_openalex(search_query, base_chap_filters, per_page, mailto, page=page)
         for item in broad_items:
@@ -427,7 +445,7 @@ def fetch_25_articles_and_25_chapters(
                     item["publisher_match"] = "Verified Requested Publisher" if pub_filters else "All Publishers"
                     seen_a.add(item["openalex_id"])
                     articles.append(item)
-            ch_batch, ex_c, fb_c = _fetch_chapters_with_transparent_fallback(
+            ch_batch, _, _ = _fetch_chapters_with_transparent_fallback(
                 search_query, [all_chap_types, sub_filter] + date_filters, pub_filters, pub_names_list, 25, mailto
             )
             for item in ch_batch:
@@ -593,10 +611,286 @@ def annotate_results_with_syllabus_sections(
         if it["title"] in mapped_labels:
             it["syllabus_section"] = mapped_labels[it["title"]]
 
+def _safe_latin1(text: str) -> str:
+    if not text:
+        return ""
+    replacements = {
+        "\u2013": "-", "\u2014": "-", "\u2018": "'", "\u2019": "'",
+        "\u201c": '"', "\u201d": '"', "\u2022": "*", "\u2026": "..."
+    }
+    for k, v in replacements.items():
+        text = text.replace(k, v)
+    return text.encode("latin-1", errors="ignore").decode("latin-1")
+
+def build_clickable_infographic_pdf(
+    institute_name: str,
+    bulletin_title: str,
+    period_label: str,
+    portal_url: str,
+    subscribed_items: List[dict],
+    oa_items: List[dict],
+    custom_note: str = ""
+) -> bytes:
+    pdf = FPDF(orientation="P", unit="mm", format="A4")
+    pdf.set_auto_page_break(auto=True, margin=14)
+    pdf.add_page()
+
+    # Hero Header Banner
+    pdf.set_fill_color(20, 52, 92)
+    pdf.rect(0, 0, 210, 44, style="F")
+    pdf.set_xy(12, 8)
+    pdf.set_text_color(173, 216, 230)
+    pdf.set_font("Helvetica", "B", 9)
+    pdf.cell(0, 5, _safe_latin1(f"{institute_name.upper()}  |  {period_label.upper()}"), ln=True)
+
+    pdf.set_x(12)
+    pdf.set_text_color(255, 255, 255)
+    pdf.set_font("Helvetica", "B", 16)
+    pdf.multi_cell(186, 7.5, _safe_latin1(bulletin_title))
+
+    if custom_note:
+        pdf.set_x(12)
+        pdf.set_font("Helvetica", "I", 9)
+        pdf.set_text_color(230, 240, 255)
+        pdf.cell(0, 5, _safe_latin1(custom_note[:115]), ln=True)
+
+    # KPI Summary Strip
+    pdf.set_y(48)
+    cards = [
+        ("SUBSCRIBED PICKS", f"{len(subscribed_items)} Curated", (232, 242, 254), (20, 52, 92)),
+        ("OPEN ACCESS PICKS", f"{len(oa_items)} Free Full-Text", (232, 248, 238), (22, 101, 52)),
+        ("DISCOVERY PORTAL", "Click to Search Live ->", (254, 243, 199), (146, 64, 14)),
+    ]
+    x_pos = 12
+    for idx, (lbl, val, bg, fg) in enumerate(cards):
+        pdf.set_fill_color(*bg)
+        pdf.rect(x_pos, 48, 60, 16, style="F")
+        pdf.set_xy(x_pos + 3, 50)
+        pdf.set_text_color(*fg)
+        pdf.set_font("Helvetica", "B", 7.5)
+        pdf.cell(54, 4, _safe_latin1(lbl), ln=True)
+        pdf.set_x(x_pos + 3)
+        pdf.set_font("Helvetica", "B", 10)
+        link_target = portal_url if (idx == 2 and portal_url) else ""
+        pdf.cell(54, 6, _safe_latin1(val), link=link_target)
+        x_pos += 63
+
+    pdf.set_y(69)
+
+    def render_section(heading: str, badge_rgb: tuple, items: List[dict]):
+        if not items:
+            return
+        pdf.set_fill_color(*badge_rgb)
+        pdf.set_text_color(255, 255, 255)
+        pdf.set_font("Helvetica", "B", 10.5)
+        pdf.set_x(12)
+        pdf.cell(186, 7.5, _safe_latin1(f"  {heading}"), ln=True, fill=True)
+        pdf.ln(2)
+
+        for idx, it in enumerate(items, 1):
+            if pdf.get_y() > 262:
+                pdf.add_page()
+            y_start = pdf.get_y()
+            pdf.set_fill_color(248, 250, 252)
+            pdf.rect(12, y_start, 186, 20, style="F")
+
+            title_txt = _safe_latin1(f"{idx}. {it.get('title', 'Untitled')[:105]}")
+            target_link = it.get("url") or it.get("doi") or portal_url or ""
+
+            pdf.set_xy(15, y_start + 2)
+            pdf.set_text_color(15, 23, 42)
+            pdf.set_font("Helvetica", "B", 9.5)
+            pdf.cell(145, 5, title_txt, link=target_link)
+
+            # Clickable Action Pill
+            if target_link:
+                pdf.set_fill_color(*badge_rgb)
+                pdf.set_text_color(255, 255, 255)
+                pdf.set_font("Helvetica", "B", 7.5)
+                pdf.set_xy(163, y_start + 2.2)
+                pdf.cell(32, 5.5, "OPEN PAPER ->", align="C", fill=True, link=target_link)
+
+            meta = f"{it.get('publisher', '')} | {it.get('venue', '')[:42]} ({it.get('year', '')}) | Section: {it.get('syllabus_section', 'General')[:45]}"
+            pdf.set_xy(15, y_start + 8.5)
+            pdf.set_text_color(71, 85, 105)
+            pdf.set_font("Helvetica", "", 8)
+            pdf.cell(180, 4.5, _safe_latin1(meta))
+
+            doi_display = it.get("doi") or it.get("url") or ""
+            if doi_display:
+                pdf.set_xy(15, y_start + 13.5)
+                pdf.set_text_color(29, 78, 216)
+                pdf.set_font("Helvetica", "U", 7.5)
+                pdf.cell(180, 4.5, _safe_latin1(doi_display[:95]), link=target_link)
+
+            pdf.set_y(y_start + 22)
+
+    render_section("INSTITUTIONAL SUBSCRIBED HIGHLIGHTS (CLICK ANY TITLE TO READ)", (20, 52, 92), subscribed_items)
+    pdf.ln(2)
+    render_section("OPEN ACCESS & FREE FULL-TEXT HIGHLIGHTS (CLICK ANY TITLE TO READ)", (22, 101, 52), oa_items)
+
+    # Footer Call-to-Action
+    if portal_url:
+        pdf.ln(3)
+        pdf.set_fill_color(241, 245, 249)
+        pdf.set_text_color(20, 52, 92)
+        pdf.set_font("Helvetica", "B", 9)
+        pdf.set_x(12)
+        pdf.cell(186, 8, _safe_latin1(f"Explore full syllabus-mapped reading lists anytime: {portal_url}"), align="C", fill=True, link=portal_url)
+
+    return bytes(pdf.output())
+
+def build_clickable_html_bulletin(
+    institute_name: str,
+    bulletin_title: str,
+    period_label: str,
+    portal_url: str,
+    subscribed_items: List[dict],
+    oa_items: List[dict],
+    custom_note: str = ""
+) -> str:
+    def render_cards(items: List[dict], accent_hex: str) -> str:
+        if not items:
+            return "<p style='color:#64748b;font-size:13px;'>No items selected in this section.</p>"
+        blocks = []
+        for idx, it in enumerate(items, 1):
+            link = it.get("url") or it.get("doi") or portal_url or "#"
+            sec = it.get("syllabus_section") or "Curriculum Reading"
+            blocks.append(f"""
+            <div style="background:#f8fafc;border-left:4px solid {accent_hex};padding:12px 14px;margin-bottom:10px;border-radius:6px;">
+              <div style="font-size:14px;font-weight:700;color:#0f172a;margin-bottom:4px;">
+                <a href="{link}" target="_blank" style="color:#0f172a;text-decoration:none;">{idx}. {it.get('title', 'Untitled')}</a>
+              </div>
+              <div style="font-size:12px;color:#475569;margin-bottom:6px;">
+                <strong>{it.get('publisher', '')}</strong> &bull; {it.get('venue', '')} ({it.get('year', '')}) &bull; <em>{sec}</em>
+              </div>
+              <a href="{link}" target="_blank" style="display:inline-block;background:{accent_hex};color:#ffffff;font-size:11px;font-weight:700;padding:5px 11px;border-radius:4px;text-decoration:none;">
+                Read Full Text / DOI &rarr;
+              </a>
+            </div>
+            """)
+        return "\n".join(blocks)
+
+    note_html = f"<p style='margin:6px 0 0 0;font-size:13px;color:#dbeafe;'>{custom_note}</p>" if custom_note else ""
+    cta_html = (
+        f"<div style='text-align:center;margin-top:20px;'>"
+        f"<a href='{portal_url}' target='_blank' style='background:#14345c;color:#ffffff;padding:11px 22px;border-radius:6px;font-weight:700;font-size:13px;text-decoration:none;'>"
+        f"Open Live Academic Discovery Portal &rarr;</a></div>"
+        if portal_url else ""
+    )
+
+    return f"""
+    <div style="font-family:Arial,Helvetica,sans-serif;max-width:680px;margin:0 auto;border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;background:#ffffff;">
+      <div style="background:linear-gradient(135deg,#14345c,#1e4e8c);padding:22px 24px;color:#ffffff;">
+        <div style="font-size:11px;letter-spacing:1px;text-transform:uppercase;color:#93c5fd;font-weight:700;">
+          {institute_name} &bull; {period_label}
+        </div>
+        <h2 style="margin:6px 0 0 0;font-size:21px;line-height:1.3;">{bulletin_title}</h2>
+        {note_html}
+      </div>
+      <div style="padding:20px 24px;">
+        <h3 style="color:#14345c;font-size:15px;border-bottom:2px solid #e2e8f0;padding-bottom:6px;margin-top:0;">
+          🏛️ Institutional Subscribed Highlights
+        </h3>
+        {render_cards(subscribed_items, "#14345c")}
+        <h3 style="color:#166534;font-size:15px;border-bottom:2px solid #e2e8f0;padding-bottom:6px;margin-top:20px;">
+          🔓 Open Access &amp; Free Full-Text Highlights
+        </h3>
+        {render_cards(oa_items, "#166534")}
+        {cta_html}
+      </div>
+    </div>
+    """
+
+def send_html_digest_email(
+    recipient_email: str,
+    subject: str,
+    html_body: str,
+    smtp_host: str,
+    smtp_port: int,
+    smtp_user: str,
+    smtp_pass: str
+):
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = subject
+    msg["From"] = smtp_user
+    msg["To"] = recipient_email
+    msg.attach(MIMEText(html_body, "html", "utf-8"))
+
+    with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=20) as server:
+        server.login(smtp_user, smtp_pass)
+        server.sendmail(smtp_user, [recipient_email], msg.as_string())
+
+def generate_course_weekly_digest_html(
+    institute_name: str,
+    course_name: str,
+    student_level: str,
+    portal_url: str,
+    catalog: dict,
+    mailto: str
+) -> str:
+    mods = catalog.get("courses", {}).get(course_name, [])
+    source_ids = catalog.get("source_ids", [])
+    issns = catalog.get("issns", [])
+    isbns = catalog.get("isbns", [])
+    from_date = (datetime.date.today() - datetime.timedelta(days=365)).isoformat()
+
+    sub_picks, oa_picks = [], []
+    seen_ids = set()
+
+    for m in mods[:5]:
+        s_arts, s_chaps, _ = fetch_25_articles_and_25_chapters(
+            search_query=m["query"],
+            student_level=student_level,
+            tier="subscribed",
+            source_ids=source_ids,
+            issns=issns,
+            isbns=isbns,
+            mailto=mailto,
+            from_date=from_date
+        )
+        for it in (s_arts[:1] + s_chaps[:1]):
+            if it["openalex_id"] not in seen_ids:
+                it["syllabus_section"] = m["label"]
+                seen_ids.add(it["openalex_id"])
+                sub_picks.append(it)
+
+        o_arts, o_chaps, _ = fetch_25_articles_and_25_chapters(
+            search_query=m["query"],
+            student_level=student_level,
+            tier="open_access",
+            source_ids=source_ids,
+            issns=issns,
+            isbns=isbns,
+            mailto=mailto,
+            from_date=from_date
+        )
+        for it in (o_arts[:1] + o_chaps[:1]):
+            if it["openalex_id"] not in seen_ids:
+                it["syllabus_section"] = m["label"]
+                seen_ids.add(it["openalex_id"])
+                oa_picks.append(it)
+
+    return build_clickable_html_bulletin(
+        institute_name=institute_name,
+        bulletin_title=f"Weekly Syllabus Digest: {course_name}",
+        period_label=f"Automated Weekly Curriculum Alert ({student_level})",
+        portal_url=portal_url,
+        subscribed_items=sub_picks[:6],
+        oa_items=oa_picks[:6],
+        custom_note="Curated articles and book chapters mapped directly to your active course modules."
+    )
+
 catalog = load_catalog()
+subscribers_list = load_subscribers()
 secret_api_key = get_secret("GEMINI_API_KEY", "")
 admin_passcode = get_secret("ADMIN_PASSWORD", "admin123")
 mailto = get_secret("OPENALEX_EMAIL", "library@university.edu")
+default_portal_url = get_secret("PORTAL_URL", "")
+smtp_host = get_secret("SMTP_HOST", "smtp.gmail.com")
+smtp_port = int(get_secret("SMTP_PORT", "465"))
+smtp_user = get_secret("SMTP_USER", "")
+smtp_pass = get_secret("SMTP_PASSWORD", "")
 
 with st.sidebar:
     st.header("🏛️ Institutional Status")
@@ -605,7 +899,8 @@ with st.sidebar:
     st.caption(
         f"• **Subscribed Journals:** {journal_display_count:,}\n"
         f"• **Subscribed ISBNs:** {len(catalog.get('isbns', [])):,}\n"
-        f"• **Loaded Courses:** {len(catalog.get('courses', {}))}"
+        f"• **Loaded Courses:** {len(catalog.get('courses', {}))}\n"
+        f"• **Weekly Digest Subscribers:** {len(subscribers_list)}"
     )
 
     if not secret_api_key:
@@ -689,7 +984,43 @@ with st.sidebar:
                     save_catalog(catalog)
                     st.success(f"Added {len(syl_files)} course(s) to student dropdown!")
 
-            st.subheader("3. Backup / Restore Institute Profile")
+            st.subheader("3. Weekly Student Digest Subscribers")
+            st.download_button(
+                label="📥 Download Subscribers (.json)",
+                data=json.dumps(subscribers_list, indent=2),
+                file_name="student_subscribers.json",
+                mime="application/json",
+                use_container_width=True
+            )
+            if subscribers_list and st.button("📧 Send Weekly Digest Now (Live Test)", use_container_width=True):
+                if not smtp_user or not smtp_pass:
+                    st.error("Add SMTP_USER and SMTP_PASSWORD in Streamlit Secrets to send automated emails.")
+                else:
+                    sent_ok = 0
+                    with st.spinner("Generating & emailing weekly syllabus digests..."):
+                        for sub in subscribers_list:
+                            if sub.get("course") in catalog.get("courses", {}):
+                                html_out = generate_course_weekly_digest_html(
+                                    institute_name=catalog.get("institute_name", "Institutional Library"),
+                                    course_name=sub["course"],
+                                    student_level=sub.get("level", "Undergraduate"),
+                                    portal_url=default_portal_url,
+                                    catalog=catalog,
+                                    mailto=mailto
+                                )
+                                send_html_digest_email(
+                                    recipient_email=sub["email"],
+                                    subject=f"Weekly Syllabus Reading Digest: {sub['course']}",
+                                    html_body=html_out,
+                                    smtp_host=smtp_host,
+                                    smtp_port=smtp_port,
+                                    smtp_user=smtp_user,
+                                    smtp_pass=smtp_pass
+                                )
+                                sent_ok += 1
+                    st.success(f"Sent {sent_ok} weekly digest email(s)!")
+
+            st.subheader("4. Backup / Restore Institute Profile")
             st.download_button(
                 label="📥 Download Institute Setup (.json)",
                 data=json.dumps(catalog, indent=2),
@@ -722,6 +1053,49 @@ st.markdown(
     "(e.g., *'only from Elsevier and Springer'*)—to get results from **Subscribed Holdings**, **Open Access**, and **Global OpenAlex**, "
     "automatically mapped to the exact **Syllabus / Curriculum Section**."
 )
+
+# Student Weekly Inbox Subscription Bar
+with st.expander("📬 Student Weekly Inbox Alert — Subscribe Your Course Syllabus to Your Email", expanded=False):
+    st.caption(
+        "Select your course uploaded by the library and enter your email address to receive one automated weekly email "
+        "with clickable research articles and book chapters mapped to your syllabus."
+    )
+    sub_col1, sub_col2, sub_col3, sub_col4 = st.columns([1.4, 1.3, 1.0, 0.9])
+    avail_courses = sorted(list(catalog.get("courses", {}).keys()))
+    with sub_col1:
+        sub_email = st.text_input("Student Email Address", placeholder="student@university.edu", key="sub_email_input")
+    with sub_col2:
+        sub_course = st.selectbox(
+            "Your Course / Syllabus",
+            options=avail_courses if avail_courses else ["No courses uploaded yet"],
+            key="sub_course_select"
+        )
+    with sub_col3:
+        sub_level = st.selectbox(
+            "Academic Level",
+            options=["Undergraduate", "Postgraduate", "Researcher/PhD"],
+            key="sub_level_select"
+        )
+    with sub_col4:
+        st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+        if st.button("Subscribe Weekly", use_container_width=True):
+            if not avail_courses:
+                st.warning("Ask your librarian to upload a course syllabus first.")
+            elif not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", sub_email.strip()):
+                st.error("Please enter a valid email address.")
+            else:
+                updated_subs = [
+                    s for s in subscribers_list
+                    if not (s.get("email", "").lower() == sub_email.strip().lower() and s.get("course") == sub_course)
+                ]
+                updated_subs.append({
+                    "email": sub_email.strip(),
+                    "course": sub_course,
+                    "level": sub_level,
+                    "subscribed_on": datetime.date.today().isoformat()
+                })
+                save_subscribers(updated_subs)
+                st.success(f"Subscribed **{sub_email.strip()}** to weekly digests for **{sub_course}**!")
 
 col_lvl, col_crs, col_time = st.columns([1.1, 1.3, 1.0])
 with col_lvl:
@@ -972,10 +1346,11 @@ if "portal_results" in st.session_state:
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     )
 
-    tab_sub, tab_oa, tab_all = st.tabs([
+    tab_sub, tab_oa, tab_all, tab_infographic = st.tabs([
         "🏛️ 1. Subscribed Content (25 + 25)",
         "🔓 2. Open Access Only (25 + 25)",
-        "🌐 3. Whole OpenAlex (25 + 25)"
+        "🌐 3. Whole OpenAlex (25 + 25)",
+        "🎨 4. Marketing Infographic Flyer (Clickable PDF & Email)"
     ])
 
     DISPLAY_COLS = [
@@ -1053,3 +1428,71 @@ if "portal_results" in st.session_state:
     render_tier_tab(tab_sub, "subscribed")
     render_tier_tab(tab_oa, "open_access")
     render_tier_tab(tab_all, "whole_openalex")
+
+    with tab_infographic:
+        st.subheader("🎨 Generate Clickable Marketing & Librarian Infographic Bulletin")
+        st.markdown(
+            "Create a ready-to-forward **Clickable Infographic PDF** (for WhatsApp, Teams, LMS, and email attachments) "
+            "and an **HTML Email Bulletin** where every paper title and button opens directly in the reader's browser."
+        )
+        inf_c1, inf_c2, inf_c3 = st.columns([1.3, 1.0, 1.2])
+        with inf_c1:
+            inf_inst = st.text_input("Target Institute / Library Name", value=catalog.get("institute_name", "Institutional Library"), key="inf_inst")
+        with inf_c2:
+            inf_period = st.selectbox("Bulletin Frequency Label", ["Weekly Research & Curriculum Digest", "Monthly Library Usage Bulletin", "Special Faculty & Student Alert"], key="inf_period")
+        with inf_c3:
+            inf_portal_link = st.text_input("Live Portal URL (for CTA button)", value=default_portal_url, placeholder="https://your-portal.streamlit.app", key="inf_url")
+
+        inf_title = st.text_input("Infographic Headline", value=f"Curated Reading Bulletin: {result_title}", key="inf_title")
+        inf_note = st.text_input("Librarian / Marketing Note (Optional)", value="Click any title or 'OPEN PAPER ->' button below to access full-text articles and book chapters.", key="inf_note")
+
+        # Gather top picks across loaded modules
+        sub_pool, oa_pool = [], []
+        for payload in results["subscribed"].values():
+            sub_pool.extend(payload["articles"][:2] + payload["chapters"][:1])
+        for payload in results["open_access"].values():
+            oa_pool.extend(payload["articles"][:2] + payload["chapters"][:1])
+
+        sub_picks_inf = sub_pool[:5]
+        oa_picks_inf = oa_pool[:5]
+
+        pdf_bytes = build_clickable_infographic_pdf(
+            institute_name=inf_inst,
+            bulletin_title=inf_title,
+            period_label=inf_period,
+            portal_url=inf_portal_link,
+            subscribed_items=sub_picks_inf,
+            oa_items=oa_picks_inf,
+            custom_note=inf_note
+        )
+        html_bulletin = build_clickable_html_bulletin(
+            institute_name=inf_inst,
+            bulletin_title=inf_title,
+            period_label=inf_period,
+            portal_url=inf_portal_link,
+            subscribed_items=sub_picks_inf,
+            oa_items=oa_picks_inf,
+            custom_note=inf_note
+        )
+
+        dl_c1, dl_c2 = st.columns(2)
+        with dl_c1:
+            st.download_button(
+                label="📄 Download Clickable Infographic Flyer (.pdf)",
+                data=pdf_bytes,
+                file_name=f"{re.sub(r'[^A-Za-z0-9]+', '_', inf_inst)}_Infographic_Bulletin.pdf",
+                mime="application/pdf",
+                type="primary",
+                use_container_width=True
+            )
+        with dl_c2:
+            st.download_button(
+                label="📧 Download Ready-to-Send Email Flyer (.html)",
+                data=html_bulletin,
+                file_name=f"{re.sub(r'[^A-Za-z0-9]+', '_', inf_inst)}_Email_Bulletin.html",
+                mime="text/html",
+                use_container_width=True
+            )
+
+        st.markdown("**Live Visual Preview (All Links Clickable):**")
+        st.components.v1.html(html_bulletin, height=620, scrolling=True)
