@@ -253,6 +253,7 @@ def _query_openalex(search_query: str, filters: List[str], per_page: int, mailto
                     "_isbn": raw_isbn,
                     "title": w.get("display_name", "Untitled"),
                     "syllabus_section": "—",
+                    "publisher_match": "All Publishers",
                     "publication_date": w.get("publication_date", ""),
                     "year": w.get("publication_year", ""),
                     "publisher": publisher_display,
@@ -287,7 +288,39 @@ def _matches_subscribed_catalog(
         return True
     return False
 
-def _fetch_chapters_with_publisher_fallback(
+PUBLISHER_DOI_PREFIXES = {
+    "elsevier": ("10.1016/", "10.1017/s", "10.1053/", "10.1067/"),
+    "springer": ("10.1007/", "10.1057/", "10.1186/", "10.1038/", "10.1365/"),
+    "wiley": ("10.1002/", "10.1111/"),
+    "ieee": ("10.1109/",),
+    "taylor": ("10.1080/", "10.1201/", "10.4324/"),
+    "oxford": ("10.1093/",),
+    "cambridge": ("10.1017/",),
+    "sage": ("10.1177/",),
+    "royal society of chemistry": ("10.1039/",),
+    "american chemical society": ("10.1021/",),
+    "aaas": ("10.1126/",)
+}
+
+def _item_belongs_to_requested_publishers(item: dict, publisher_names: List[str]) -> bool:
+    if not publisher_names:
+        return True
+    pub_text = f"{item.get('publisher', '')} {item.get('venue', '')}".lower()
+    doi_text = (item.get("doi") or "").lower()
+
+    for req_pub in publisher_names:
+        key = req_pub.strip().lower()
+        if not key:
+            continue
+        if key in pub_text:
+            return True
+        for prefix_key, prefixes in PUBLISHER_DOI_PREFIXES.items():
+            if prefix_key in key or key in prefix_key:
+                if any(p in doi_text for p in prefixes):
+                    return True
+    return False
+
+def _fetch_chapters_with_transparent_fallback(
     search_query: str,
     base_chap_filters: List[str],
     pub_filters: List[str],
@@ -295,22 +328,62 @@ def _fetch_chapters_with_publisher_fallback(
     per_page: int,
     mailto: str,
     page: int = 1
-) -> List[dict]:
+) -> Tuple[List[dict], int, int]:
+    """
+    Returns (chapters_list, exact_publisher_count, fallback_other_publisher_count).
+    """
+    if not pub_filters or not publisher_names:
+        items = _query_openalex(search_query, base_chap_filters, per_page, mailto, page=page)
+        for it in items:
+            it["publisher_match"] = "All Publishers"
+        return items[:per_page], len(items[:per_page]), 0
+
+    # Stage 1A: Primary lookup via OpenAlex host_organization_lineage
     results = _query_openalex(search_query, base_chap_filters + pub_filters, per_page, mailto, page=page)
-    if pub_filters and publisher_names and len(results) < per_page:
-        seen = {r["openalex_id"] for r in results}
-        pub_terms = " OR ".join(f'"{p}"' for p in publisher_names)
-        fallback_query = f"{search_query} ({pub_terms})"
-        fallback_items = _query_openalex(fallback_query, base_chap_filters, per_page, mailto, page=page)
-        for item in fallback_items:
-            if item["openalex_id"] not in seen:
-                if item["publisher"] == "Unknown / Book Imprint":
-                    item["publisher"] = f"Matched via {', '.join(publisher_names)}"
+    for it in results:
+        it["publisher_match"] = "Verified Requested Publisher"
+    seen = {r["openalex_id"] for r in results}
+
+    # Stage 1B: Check raw_source_name for book imprints belonging to requested publishers
+    for pub_name in publisher_names:
+        if len(results) >= per_page:
+            break
+        raw_src_items = _query_openalex(
+            search_query,
+            base_chap_filters + [f"primary_location.raw_source_name.search:{pub_name}"],
+            per_page,
+            mailto,
+            page=page
+        )
+        for item in raw_src_items:
+            if item["openalex_id"] not in seen and _item_belongs_to_requested_publishers(item, publisher_names):
+                item["publisher_match"] = "Verified Requested Publisher"
                 seen.add(item["openalex_id"])
                 results.append(item)
                 if len(results) >= per_page:
                     break
-    return results[:per_page]
+
+    exact_count = len(results)
+    fallback_count = 0
+
+    # Stage 2: If OpenAlex has fewer than per_page indexed chapters for the requested publishers,
+    # backfill remaining slots from other publishers and flag each row clearly.
+    if len(results) < per_page:
+        broad_items = _query_openalex(search_query, base_chap_filters, per_page, mailto, page=page)
+        for item in broad_items:
+            if item["openalex_id"] not in seen:
+                if _item_belongs_to_requested_publishers(item, publisher_names):
+                    item["publisher_match"] = "Verified Requested Publisher"
+                    exact_count += 1
+                else:
+                    item["publisher_match"] = "Fallback: Other Publisher (Sparse OpenAlex Chapter Index)"
+                    fallback_count += 1
+                seen.add(item["openalex_id"])
+                results.append(item)
+                if len(results) >= per_page:
+                    break
+
+    return results[:per_page], exact_count, fallback_count
 
 def fetch_25_articles_and_25_chapters(
     search_query: str,
@@ -324,7 +397,7 @@ def fetch_25_articles_and_25_chapters(
     to_date: str = "",
     publisher_ids: Optional[List[str]] = None,
     publisher_names: Optional[List[str]] = None
-) -> Tuple[List[dict], List[dict]]:
+) -> Tuple[List[dict], List[dict], dict]:
     date_filters = []
     if from_date and re.match(r"^\d{4}-\d{2}-\d{2}$", from_date):
         date_filters.append(f"from_publication_date:{from_date}")
@@ -337,10 +410,11 @@ def fetch_25_articles_and_25_chapters(
 
     all_extra_filters = date_filters + pub_filters
     pub_names_list = publisher_names or []
+    chap_stats = {"exact": 0, "fallback": 0}
 
     if tier == "subscribed":
         if not source_ids and not issns and not isbns:
-            return [], []
+            return [], [], chap_stats
         all_art_types = "type:article|review|preprint"
         all_chap_types = "type:book-chapter|book"
         articles, chapters = [], []
@@ -350,20 +424,23 @@ def fetch_25_articles_and_25_chapters(
             sub_filter = f"primary_location.source.id:{'|'.join(source_ids)}"
             for item in _query_openalex(search_query, [all_art_types, sub_filter] + all_extra_filters, 25, mailto):
                 if item["openalex_id"] not in seen_a:
+                    item["publisher_match"] = "Verified Requested Publisher" if pub_filters else "All Publishers"
                     seen_a.add(item["openalex_id"])
                     articles.append(item)
-            for item in _fetch_chapters_with_publisher_fallback(
+            ch_batch, ex_c, fb_c = _fetch_chapters_with_transparent_fallback(
                 search_query, [all_chap_types, sub_filter] + date_filters, pub_filters, pub_names_list, 25, mailto
-            ):
+            )
+            for item in ch_batch:
                 if item["openalex_id"] not in seen_c:
                     seen_c.add(item["openalex_id"])
                     chapters.append(item)
 
         if 0 < len(isbns) <= 50 and len(chapters) < 25:
             isbn_filter = f"biblio.isbn:{'|'.join(isbns)}"
-            for item in _fetch_chapters_with_publisher_fallback(
+            ch_batch, _, _ = _fetch_chapters_with_transparent_fallback(
                 search_query, [all_chap_types, isbn_filter] + date_filters, pub_filters, pub_names_list, 25 - len(chapters), mailto
-            ):
+            )
+            for item in ch_batch:
                 if item["openalex_id"] not in seen_c:
                     seen_c.add(item["openalex_id"])
                     chapters.append(item)
@@ -381,6 +458,7 @@ def fetch_25_articles_and_25_chapters(
                     break
                 for item in pool_a:
                     if item["openalex_id"] not in seen_a and _matches_subscribed_catalog(item, source_id_set, issn_set, isbn_set):
+                        item["publisher_match"] = "Verified Requested Publisher" if pub_filters else "All Publishers"
                         seen_a.add(item["openalex_id"])
                         articles.append(item)
                         if len(articles) >= 25:
@@ -389,7 +467,7 @@ def fetch_25_articles_and_25_chapters(
             for pg in (1, 2):
                 if len(chapters) >= 25:
                     break
-                pool_c = _fetch_chapters_with_publisher_fallback(
+                pool_c, _, _ = _fetch_chapters_with_transparent_fallback(
                     search_query, [all_chap_types] + date_filters, pub_filters, pub_names_list, 200, mailto, page=pg
                 )
                 if not pool_c:
@@ -401,7 +479,10 @@ def fetch_25_articles_and_25_chapters(
                         if len(chapters) >= 25:
                             break
 
-        return articles[:25], chapters[:25]
+        chapters = chapters[:25]
+        chap_stats["exact"] = sum(1 for c in chapters if c.get("publisher_match") == "Verified Requested Publisher")
+        chap_stats["fallback"] = sum(1 for c in chapters if str(c.get("publisher_match", "")).startswith("Fallback:"))
+        return articles[:25], chapters, chap_stats
 
     if student_level == "Undergraduate":
         article_types = "type:review|article"
@@ -426,18 +507,23 @@ def fetch_25_articles_and_25_chapters(
         seen_a, articles = set(), []
         for item in doaj_art + core_art:
             if item["openalex_id"] not in seen_a:
+                item["publisher_match"] = "Verified Requested Publisher" if pub_filters else "All Publishers"
                 seen_a.add(item["openalex_id"])
                 articles.append(item)
-        chapters = _fetch_chapters_with_publisher_fallback(
+        chapters, ex_c, fb_c = _fetch_chapters_with_transparent_fallback(
             search_query, [chapter_types, "is_oa:true"] + date_filters, pub_filters, pub_names_list, 25, mailto
         )
-        return articles[:25], chapters[:25]
+        chap_stats = {"exact": ex_c, "fallback": fb_c}
+        return articles[:25], chapters[:25], chap_stats
 
     articles = _query_openalex(search_query, [article_types] + all_extra_filters, 25, mailto)
-    chapters = _fetch_chapters_with_publisher_fallback(
+    for item in articles:
+        item["publisher_match"] = "Verified Requested Publisher" if pub_filters else "All Publishers"
+    chapters, ex_c, fb_c = _fetch_chapters_with_transparent_fallback(
         search_query, [chapter_types] + date_filters, pub_filters, pub_names_list, 25, mailto
     )
-    return articles[:25], chapters[:25]
+    chap_stats = {"exact": ex_c, "fallback": fb_c}
+    return articles[:25], chapters[:25], chap_stats
 
 def annotate_results_with_syllabus_sections(
     client,
@@ -791,7 +877,7 @@ if st.button("🚀 Discover Articles & Book Chapters", type="primary", use_conta
     pub_display_joined = " | ".join(resolved_pub_names)
     for mod_label, query_str in search_items:
         for tier_key in ["subscribed", "open_access", "whole_openalex"]:
-            arts, chaps = fetch_25_articles_and_25_chapters(
+            arts, chaps, chap_stats = fetch_25_articles_and_25_chapters(
                 search_query=query_str,
                 student_level=effective_level,
                 tier=tier_key,
@@ -816,7 +902,9 @@ if st.button("🚀 Discover Articles & Book Chapters", type="primary", use_conta
                 "to_date": active_to_date,
                 "publisher": pub_display_joined,
                 "articles": arts,
-                "chapters": chaps
+                "chapters": chaps,
+                "chap_exact_count": chap_stats.get("exact", 0),
+                "chap_fallback_count": chap_stats.get("fallback", 0)
             }
             step_count += 1
             progress.progress(step_count / total_steps, text=f"Processed {mod_label} ({tier_key})...")
@@ -842,7 +930,7 @@ if "portal_results" in st.session_state:
     has_subs = st.session_state["has_subs"]
 
     EXPORT_COLS = [
-        "title", "syllabus_section", "publication_date", "year", "publisher", "venue",
+        "title", "syllabus_section", "publisher_match", "publication_date", "year", "publisher", "venue",
         "issn_l", "type", "authors", "citations", "is_oa", "doi", "url", "openalex_id"
     ]
 
@@ -891,7 +979,7 @@ if "portal_results" in st.session_state:
     ])
 
     DISPLAY_COLS = [
-        "title", "syllabus_section", "publication_date", "year", "publisher", "venue",
+        "title", "syllabus_section", "publisher_match", "publication_date", "year", "publisher", "venue",
         "issn_l", "type", "authors", "citations", "is_oa", "doi", "url"
     ]
 
@@ -929,6 +1017,7 @@ if "portal_results" in st.session_state:
                         df_a,
                         column_config={
                             "syllabus_section": st.column_config.TextColumn("Syllabus / Curriculum Section", width="medium"),
+                            "publisher_match": st.column_config.TextColumn("Publisher Match Status", width="medium"),
                             "url": st.column_config.LinkColumn("Read / Link"),
                             "doi": st.column_config.LinkColumn("DOI")
                         },
@@ -938,6 +1027,13 @@ if "portal_results" in st.session_state:
                     st.info("No articles matched this query under the current filter.")
 
             with sub_chap_tab:
+                if mod_data.get("publisher") and mod_data.get("chap_fallback_count", 0) > 0:
+                    st.info(
+                        f"ℹ️ **OpenAlex Chapter Indexing Note:** OpenAlex indexed **{mod_data.get('chap_exact_count', 0)}** "
+                        f"book chapter(s) directly tagged under **{mod_data['publisher']}** for this query/timeframe. "
+                        f"To provide a complete reading list, the remaining **{mod_data['chap_fallback_count']}** slot(s) "
+                        f"were filled with top-ranked chapters from other publishers (labeled in the **Publisher Match Status** column)."
+                    )
                 if mod_data["chapters"]:
                     df_c = pd.DataFrame(mod_data["chapters"])[DISPLAY_COLS]
                     df_c.index = range(1, len(df_c) + 1)
@@ -945,6 +1041,7 @@ if "portal_results" in st.session_state:
                         df_c,
                         column_config={
                             "syllabus_section": st.column_config.TextColumn("Syllabus / Curriculum Section", width="medium"),
+                            "publisher_match": st.column_config.TextColumn("Publisher Match Status", width="medium"),
                             "url": st.column_config.LinkColumn("Read / Link"),
                             "doi": st.column_config.LinkColumn("DOI")
                         },
