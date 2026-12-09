@@ -3,10 +3,11 @@ import io
 import re
 import json
 import time
+import datetime
 import requests
 import pandas as pd
 import streamlit as st
-from typing import List, Literal, Tuple
+from typing import List, Literal, Tuple, Optional
 from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
@@ -88,11 +89,23 @@ class SyllabusPlan(BaseModel):
     chapters: List[ChapterQuery] = Field(description="Ordered list of extracted chapters/modules")
 
 class LaymanQueryPlan(BaseModel):
-    interpreted_topic: str = Field(description="Clear academic title summarizing the student's question")
+    interpreted_topic: str = Field(description="Clear academic title summarizing the student's topic")
     plain_english_summary: str = Field(description="2-sentence plain-language overview of what the student is exploring")
     matched_module_note: str = Field(description="Brief note linking to a relevant syllabus module if a course was selected, else empty string")
     openalex_search_query: str = Field(
-        description="Clean academic search query (4 to 7 key technical terms) optimized for OpenAlex"
+        description="Clean academic topic keywords ONLY (exclude dates, years, and publisher names; 3 to 7 technical terms)"
+    )
+    from_publication_date: str = Field(
+        default="",
+        description="ISO start date YYYY-MM-DD if the user specified a recency or start date (e.g. 'last 1 year' -> 1 year ago from today; 'since 2024' -> '2024-01-01'), else empty string"
+    )
+    to_publication_date: str = Field(
+        default="",
+        description="ISO end date YYYY-MM-DD if the user specified an upper date bound (e.g. 'before 2023' -> '2022-12-31'), else empty string"
+    )
+    publisher_name: str = Field(
+        default="",
+        description="Canonical publisher name if the user explicitly requested content from a specific publisher (e.g., 'Elsevier', 'Springer Nature', 'IEEE', 'Wiley', 'AAAS', 'Oxford University Press', 'Taylor & Francis'), else empty string"
     )
 
 def extract_syllabus_text(uploaded_file) -> str:
@@ -160,6 +173,26 @@ def parse_multiple_subscription_files(uploaded_files, mailto: str) -> Tuple[List
 
     return list(set(source_ids)), list(isbns), total_sheets
 
+def resolve_publisher_id(publisher_name: str, mailto: str) -> Tuple[Optional[str], Optional[str]]:
+    if not publisher_name or not publisher_name.strip():
+        return None, None
+    try:
+        resp = requests.get(
+            "https://api.openalex.org/publishers",
+            params={"search": publisher_name.strip(), "per-page": 5, "mailto": mailto},
+            timeout=15
+        )
+        if resp.status_code == 200:
+            results = resp.json().get("results", [])
+            if results:
+                best = sorted(results, key=lambda x: (x.get("hierarchy_level", 99), -x.get("works_count", 0)))[0]
+                short_id = best.get("id", "").split("/")[-1]
+                canonical = best.get("display_name", publisher_name.strip())
+                return short_id, canonical
+    except Exception:
+        pass
+    return None, None
+
 def _query_openalex(search_query: str, filters: List[str], per_page: int, mailto: str) -> List[dict]:
     base_url = "https://api.openalex.org/works"
     params = {
@@ -181,17 +214,22 @@ def _query_openalex(search_query: str, filters: List[str], per_page: int, mailto
                     a.get("author", {}).get("display_name", "")
                     for a in (w.get("authorships") or [])[:3]
                 ]
+                publisher_display = source.get("host_organization_name") or "Unknown Publisher"
+                doi_val = w.get("doi") or ""
                 cleaned.append({
                     "openalex_id": w.get("id", ""),
                     "title": w.get("display_name", "Untitled"),
-                    "authors": ", ".join(filter(None, authors)) or "Unknown",
+                    "publication_date": w.get("publication_date", ""),
                     "year": w.get("publication_year", ""),
-                    "type": w.get("type", ""),
+                    "publisher": publisher_display,
                     "venue": source.get("display_name", "Unknown Venue"),
-                    "issn_l": source.get("issn_l", ""),
+                    "issn_l": source.get("issn_l") or "",
+                    "type": w.get("type", ""),
+                    "authors": ", ".join(filter(None, authors)) or "Unknown",
                     "citations": w.get("cited_by_count", 0),
                     "is_oa": "Yes" if oa_info.get("is_oa") else "No",
-                    "url": oa_info.get("oa_url") or primary_loc.get("pdf_url") or w.get("doi") or ""
+                    "doi": doi_val,
+                    "url": oa_info.get("oa_url") or primary_loc.get("pdf_url") or doi_val or ""
                 })
             return cleaned
         elif resp.status_code == 429:
@@ -206,7 +244,10 @@ def fetch_25_articles_and_25_chapters(
     tier: Literal["subscribed", "open_access", "whole_openalex"],
     source_ids: List[str],
     isbns: List[str],
-    mailto: str
+    mailto: str,
+    from_date: str = "",
+    to_date: str = "",
+    publisher_id: Optional[str] = None
 ) -> Tuple[List[dict], List[dict]]:
     if student_level == "Undergraduate":
         article_types = "type:review|article"
@@ -221,17 +262,25 @@ def fetch_25_articles_and_25_chapters(
         article_types = "type:article|review|preprint"
         chapter_types = "type:book-chapter|book"
 
+    extra_filters = []
+    if from_date and re.match(r"^\d{4}-\d{2}-\d{2}$", from_date):
+        extra_filters.append(f"from_publication_date:{from_date}")
+    if to_date and re.match(r"^\d{4}-\d{2}-\d{2}$", to_date):
+        extra_filters.append(f"to_publication_date:{to_date}")
+    if publisher_id:
+        extra_filters.append(f"primary_location.source.host_organization_lineage:{publisher_id}")
+
     if tier == "subscribed":
         if not source_ids and not isbns:
             return [], []
         articles, chapters = [], []
         if source_ids:
             sub_filter = f"primary_location.source.id:{'|'.join(source_ids[:50])}"
-            articles = _query_openalex(search_query, [article_types, sub_filter], 25, mailto)
-            chapters = _query_openalex(search_query, [chapter_types, sub_filter], 25, mailto)
+            articles = _query_openalex(search_query, [article_types, sub_filter] + extra_filters, 25, mailto)
+            chapters = _query_openalex(search_query, [chapter_types, sub_filter] + extra_filters, 25, mailto)
         if isbns and len(chapters) < 25:
             isbn_filter = f"biblio.isbn:{'|'.join(isbns[:50])}"
-            extra_chapters = _query_openalex(search_query, [chapter_types, isbn_filter], 25 - len(chapters), mailto)
+            extra_chapters = _query_openalex(search_query, [chapter_types, isbn_filter] + extra_filters, 25 - len(chapters), mailto)
             seen = {c["openalex_id"] for c in chapters}
             for c in extra_chapters:
                 if c["openalex_id"] not in seen:
@@ -240,21 +289,21 @@ def fetch_25_articles_and_25_chapters(
 
     if tier == "open_access":
         doaj_art = _query_openalex(
-            search_query, [article_types, "is_oa:true", "primary_location.source.is_in_doaj:true"], 25, mailto
+            search_query, [article_types, "is_oa:true", "primary_location.source.is_in_doaj:true"] + extra_filters, 25, mailto
         )
         core_art = _query_openalex(
-            search_query, [article_types, "is_oa:true", "primary_location.source.is_core:true"], 25, mailto
+            search_query, [article_types, "is_oa:true", "primary_location.source.is_core:true"] + extra_filters, 25, mailto
         )
         seen_a, articles = set(), []
         for item in doaj_art + core_art:
             if item["openalex_id"] not in seen_a:
                 seen_a.add(item["openalex_id"])
                 articles.append(item)
-        chapters = _query_openalex(search_query, [chapter_types, "is_oa:true"], 25, mailto)
+        chapters = _query_openalex(search_query, [chapter_types, "is_oa:true"] + extra_filters, 25, mailto)
         return articles[:25], chapters[:25]
 
-    articles = _query_openalex(search_query, [article_types], 25, mailto)
-    chapters = _query_openalex(search_query, [chapter_types], 25, mailto)
+    articles = _query_openalex(search_query, [article_types] + extra_filters, 25, mailto)
+    chapters = _query_openalex(search_query, [chapter_types] + extra_filters, 25, mailto)
     return articles[:25], chapters[:25]
 
 catalog = load_catalog()
@@ -378,14 +427,14 @@ with st.sidebar:
 
 st.title("🎓 Academic Curriculum & Discovery Portal")
 st.markdown(
-    "Ask any question in plain everyday language—or optionally filter by your **Academic Level** and **Course**—"
-    "to discover **Top 25 Articles** and **Top 25 Book Chapters** across **Subscribed Holdings**, **Open Access**, and **Global OpenAlex**."
+    "Ask any question in plain everyday language—including **date windows** (e.g., *'from last 1 year'*) or **specific publishers** "
+    "(e.g., *'from Elsevier'* or *'published by Springer'*)—or filter by **Academic Level**, **Course**, and **Timeframe**."
 )
 
-col_lvl, col_crs = st.columns(2)
+col_lvl, col_crs, col_time = st.columns([1.1, 1.3, 1.0])
 with col_lvl:
     student_level = st.selectbox(
-        "Academic Level (Optional — defaults to All Levels)",
+        "Academic Level (Optional)",
         options=["All Levels (General)", "Undergraduate", "Postgraduate", "Researcher/PhD"],
         index=0
     )
@@ -393,14 +442,21 @@ with col_lvl:
 course_options = ["All Courses / General Search"] + sorted(list(catalog.get("courses", {}).keys()))
 with col_crs:
     selected_course = st.selectbox(
-        "Course / Syllabus (Optional — defaults to General Search)",
+        "Course / Syllabus (Optional)",
         options=course_options,
+        index=0
+    )
+
+with col_time:
+    timeframe_choice = st.selectbox(
+        "Publication Timeframe (Optional)",
+        options=["Any Year (or Query-Based)", "Last 1 Year", "Last 2 Years", "Last 5 Years"],
         index=0
     )
 
 layman_question = st.text_area(
     "Ask your question or enter a topic in simple everyday language (leave blank to load full selected course modules):",
-    placeholder="e.g., Why do electric car batteries lose range in winter? OR Explain how CRISPR edits genes...",
+    placeholder="e.g., Give me machine learning content from Elsevier in the last 1 year OR Explain how CRISPR edits genes...",
     height=95
 )
 
@@ -423,13 +479,28 @@ if st.button("🚀 Discover Articles & Book Chapters", type="primary", use_conta
         st.error("Gemini API Key is missing. Please configure GEMINI_API_KEY in Streamlit Secrets or the sidebar.")
         st.stop()
 
+    today_dt = datetime.date.today()
+    today_str = today_dt.isoformat()
+
+    ui_from_date = ""
+    if timeframe_choice == "Last 1 Year":
+        ui_from_date = (today_dt - datetime.timedelta(days=365)).isoformat()
+    elif timeframe_choice == "Last 2 Years":
+        ui_from_date = (today_dt - datetime.timedelta(days=730)).isoformat()
+    elif timeframe_choice == "Last 5 Years":
+        ui_from_date = (today_dt - datetime.timedelta(days=1825)).isoformat()
+
     source_ids = catalog.get("source_ids", [])
     isbns = catalog.get("isbns", [])
     search_items = []
     summary_note = None
+    active_from_date = ui_from_date
+    active_to_date = ""
+    resolved_pub_id = None
+    resolved_pub_name = ""
 
     if has_question:
-        with st.spinner("Interpreting your question with Gemini..."):
+        with st.spinner("Interpreting topic, timeframe, and publisher filters with Gemini..."):
             client = genai.Client(api_key=api_key)
             course_context = ""
             if has_course:
@@ -438,13 +509,16 @@ if st.button("🚀 Discover Articles & Book Chapters", type="primary", use_conta
                 course_context = f"\nThe student is enrolled in '{selected_course}' covering: {mod_summary}.\nAnchor the academic search to this course context where relevant."
 
             prompt = f"""
-            A student ({student_level}) asked this question in plain everyday language:
+            Today's date is {today_str}.
+            A student ({student_level}) asked this query in plain everyday language:
             "{layman_question.strip()}"
             {course_context}
 
             {level_prompt_guide}
-            Translate their question into a clean, high-precision OpenAlex academic search query (4 to 7 key technical terms),
-            provide a clear academic topic title, and give a 2-sentence plain-English overview.
+            Extract:
+            1. openalex_search_query: ONLY the core academic subject keywords (3 to 7 technical terms). DO NOT include dates, years (like '2025' or 'last 1 year'), or publisher names inside openalex_search_query.
+            2. from_publication_date & to_publication_date: If the user specifies a timeframe (e.g., "last 1 year" -> {(today_dt - datetime.timedelta(days=365)).isoformat()}, "last 6 months" -> {(today_dt - datetime.timedelta(days=182)).isoformat()}, "since 2024" -> "2024-01-01", "in 2026" -> from "2026-01-01" to "2026-12-31"), return exact YYYY-MM-DD strings. Otherwise return empty strings.
+            3. publisher_name: If the user asks for content from a specific publisher (e.g., "Elsevier", "Springer", "IEEE", "Wiley", "AAAS", "Nature", "Taylor & Francis", "Oxford University Press"), return the publisher's name; otherwise return an empty string.
             """
             resp = generate_with_retry(
                 client=client,
@@ -453,7 +527,7 @@ if st.button("🚀 Discover Articles & Book Chapters", type="primary", use_conta
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
                     response_schema=LaymanQueryPlan,
-                    temperature=0.2
+                    temperature=0.1
                 )
             )
             q_plan = LaymanQueryPlan.model_validate_json(resp.text)
@@ -462,15 +536,31 @@ if st.button("🚀 Discover Articles & Book Chapters", type="primary", use_conta
             summary_note = q_plan.plain_english_summary
             if q_plan.matched_module_note:
                 summary_note += f"\n\n**Course Connection:** {q_plan.matched_module_note}"
+
+            if q_plan.from_publication_date:
+                active_from_date = q_plan.from_publication_date
+            if q_plan.to_publication_date:
+                active_to_date = q_plan.to_publication_date
+
+            if q_plan.publisher_name:
+                resolved_pub_id, resolved_pub_name = resolve_publisher_id(q_plan.publisher_name, mailto)
+                if not resolved_pub_id:
+                    st.warning(f"Could not match publisher '{q_plan.publisher_name}' in OpenAlex's publisher registry; running search without publisher restriction.")
     else:
         result_title = selected_course
         mods = catalog["courses"].get(selected_course, [])
         search_items = [(m["label"], m["query"]) for m in mods]
 
-    if summary_note:
-        st.success(f"**Topic Identified:** {result_title}\n\n{summary_note}")
-    else:
-        st.success(f"Loaded Course: **{result_title}** ({len(search_items)} modules)")
+    filter_badges = []
+    if active_from_date or active_to_date:
+        filter_badges.append(f"📅 **Date Window:** `{active_from_date or 'Any'}` to `{active_to_date or today_str}`")
+    if resolved_pub_name:
+        filter_badges.append(f"🏢 **Publisher Filter:** `{resolved_pub_name}` (ID: `{resolved_pub_id}`)")
+
+    banner_text = f"**Topic Identified:** {result_title}\n\n{summary_note}" if summary_note else f"Loaded Course: **{result_title}** ({len(search_items)} modules)"
+    if filter_badges:
+        banner_text += "\n\n**Active Verification Filters:** " + "  |  ".join(filter_badges)
+    st.success(banner_text)
 
     all_data = {"subscribed": {}, "open_access": {}, "whole_openalex": {}}
     progress = st.progress(0, text="Searching Subscribed Holdings, Open Access, and Whole OpenAlex...")
@@ -485,10 +575,16 @@ if st.button("🚀 Discover Articles & Book Chapters", type="primary", use_conta
                 tier=tier_key,
                 source_ids=source_ids,
                 isbns=isbns,
-                mailto=mailto
+                mailto=mailto,
+                from_date=active_from_date,
+                to_date=active_to_date,
+                publisher_id=resolved_pub_id
             )
             all_data[tier_key][mod_label] = {
                 "query": query_str,
+                "from_date": active_from_date,
+                "to_date": active_to_date,
+                "publisher": resolved_pub_name,
                 "articles": arts,
                 "chapters": chaps
             }
@@ -515,13 +611,27 @@ if "portal_results" in st.session_state:
             rows = []
             for mod_name, payload in results[tier_key].items():
                 for rank, item in enumerate(payload["articles"], 1):
-                    rows.append({"Topic / Module": mod_name, "Category": "Article", "Rank": rank, **item})
+                    rows.append({
+                        "Topic / Module": mod_name,
+                        "Category": "Article",
+                        "Rank": rank,
+                        "Applied_From_Date": payload.get("from_date", ""),
+                        "Applied_Publisher_Filter": payload.get("publisher", ""),
+                        **item
+                    })
                 for rank, item in enumerate(payload["chapters"], 1):
-                    rows.append({"Topic / Module": mod_name, "Category": "Book Chapter", "Rank": rank, **item})
+                    rows.append({
+                        "Topic / Module": mod_name,
+                        "Category": "Book Chapter",
+                        "Rank": rank,
+                        "Applied_From_Date": payload.get("from_date", ""),
+                        "Applied_Publisher_Filter": payload.get("publisher", ""),
+                        **item
+                    })
             pd.DataFrame(rows).to_excel(writer, sheet_name=sheet_prefix, index=False)
 
     st.download_button(
-        label="📥 Download Complete Multi-Tier Report (.xlsx)",
+        label="📥 Download Complete Verification Report (.xlsx)",
         data=excel_buffer.getvalue(),
         file_name=f"{re.sub(r'[^A-Za-z0-9]+', '_', result_title)}_Discovery.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -532,6 +642,11 @@ if "portal_results" in st.session_state:
         "🔓 2. Open Access Only (25 + 25)",
         "🌐 3. Whole OpenAlex (25 + 25)"
     ])
+
+    DISPLAY_COLS = [
+        "title", "publication_date", "year", "publisher", "venue",
+        "issn_l", "type", "authors", "citations", "is_oa", "doi", "url"
+    ]
 
     def render_tier_tab(tab_container, tier_key: str):
         with tab_container:
@@ -546,7 +661,13 @@ if "portal_results" in st.session_state:
             modules = list(results[tier_key].keys())
             selected_mod = st.selectbox("Select Topic / Syllabus Module", options=modules, key=f"select_{tier_key}")
             mod_data = results[tier_key][selected_mod]
-            st.caption(f"Academic Search Query Used: `{mod_data['query']}`")
+
+            meta_line = f"Academic Keywords: `{mod_data['query']}`"
+            if mod_data.get("from_date"):
+                meta_line += f"  |  From Date: `{mod_data['from_date']}`"
+            if mod_data.get("publisher"):
+                meta_line += f"  |  Publisher: `{mod_data['publisher']}`"
+            st.caption(meta_line)
 
             sub_art_tab, sub_chap_tab = st.tabs([
                 f"📄 Top 25 Articles ({len(mod_data['articles'])} found)",
@@ -555,17 +676,31 @@ if "portal_results" in st.session_state:
 
             with sub_art_tab:
                 if mod_data["articles"]:
-                    df_a = pd.DataFrame(mod_data["articles"])[["title", "authors", "year", "venue", "citations", "is_oa", "url"]]
+                    df_a = pd.DataFrame(mod_data["articles"])[DISPLAY_COLS]
                     df_a.index = range(1, len(df_a) + 1)
-                    st.dataframe(df_a, column_config={"url": st.column_config.LinkColumn("Read / DOI")}, use_container_width=True)
+                    st.dataframe(
+                        df_a,
+                        column_config={
+                            "url": st.column_config.LinkColumn("Read / Link"),
+                            "doi": st.column_config.LinkColumn("DOI")
+                        },
+                        use_container_width=True
+                    )
                 else:
                     st.info("No articles matched this query under the current filter.")
 
             with sub_chap_tab:
                 if mod_data["chapters"]:
-                    df_c = pd.DataFrame(mod_data["chapters"])[["title", "authors", "year", "venue", "citations", "is_oa", "url"]]
+                    df_c = pd.DataFrame(mod_data["chapters"])[DISPLAY_COLS]
                     df_c.index = range(1, len(df_c) + 1)
-                    st.dataframe(df_c, column_config={"url": st.column_config.LinkColumn("Read / DOI")}, use_container_width=True)
+                    st.dataframe(
+                        df_c,
+                        column_config={
+                            "url": st.column_config.LinkColumn("Read / Link"),
+                            "doi": st.column_config.LinkColumn("DOI")
+                        },
+                        use_container_width=True
+                    )
                 else:
                     st.info("No book chapters matched this query under the current filter.")
 
