@@ -270,7 +270,6 @@ def _query_openalex(search_query: str, filters: List[str], per_page: int, mailto
                 primary_loc = w.get("primary_location") or {}
                 source = primary_loc.get("source") or {}
                 oa_info = w.get("open_access") or {}
-                biblio = w.get("biblio") or {}
                 authors = [
                     a.get("author", {}).get("display_name", "")
                     for a in (w.get("authorships") or [])[:3]
@@ -281,13 +280,11 @@ def _query_openalex(search_query: str, filters: List[str], per_page: int, mailto
                 all_src_issns = [x.upper() for x in (source.get("issn") or []) if x]
                 if source.get("issn_l"):
                     all_src_issns.append(source.get("issn_l").upper())
-                raw_isbn = re.sub(r"[^0-9X]", "", str(biblio.get("isbn") or "").upper())
 
                 cleaned.append({
                     "openalex_id": w.get("id", ""),
                     "_source_id": src_short_id,
                     "_all_issns": all_src_issns,
-                    "_isbn": raw_isbn,
                     "title": w.get("display_name", "Untitled"),
                     "syllabus_section": "—",
                     "publisher_match": "All Publishers",
@@ -315,16 +312,13 @@ def _query_openalex(search_query: str, filters: List[str], per_page: int, mailto
 def _matches_subscribed_catalog(
     item: dict,
     source_id_set: Set[str],
-    issn_set: Set[str],
-    isbn_set: Set[str]
+    issn_set: Set[str]
 ) -> bool:
     if item.get("_source_id") and item["_source_id"] in source_id_set:
         return True
     for issn_val in item.get("_all_issns", []):
         if issn_val in issn_set:
             return True
-    if item.get("_isbn") and item["_isbn"] in isbn_set:
-        return True
     return False
 
 PUBLISHER_DOI_PREFIXES = {
@@ -445,30 +439,14 @@ def fetch_25_articles_and_25_chapters(
     chap_stats = {"exact": 0, "fallback": 0}
 
     if tier == "subscribed":
-        if not source_ids and not issns and not isbns:
+        if not source_ids and not issns:
             return [], [], chap_stats
         all_art_types = "type:article|review|preprint"
         all_chap_types = "type:book-chapter|book"
         articles, chapters = [], []
         seen_a, seen_c = set(), set()
 
-        # 1. Server-side batched ISBN search across ALL subscribed ISBNs (50 per OpenAlex filter call)
-        clean_isbns = sorted(list({re.sub(r"[^0-9X]", "", x.upper()) for x in isbns if x}))
-        for i in range(0, len(clean_isbns), 50):
-            if len(chapters) >= 25:
-                break
-            isbn_batch = clean_isbns[i:i+50]
-            isbn_filter = f"biblio.isbn:{'|'.join(isbn_batch)}"
-            batch_chaps = _query_openalex(
-                search_query, [all_chap_types, isbn_filter] + all_extra_filters, 25 - len(chapters), mailto
-            )
-            for item in batch_chaps:
-                if item["openalex_id"] not in seen_c:
-                    item["publisher_match"] = "Verified Subscribed ISBN"
-                    seen_c.add(item["openalex_id"])
-                    chapters.append(item)
-
-        # 2. Server-side source.id search (direct if <=50, or batched if <=250; otherwise fast pool scan + batched chapters)
+        # 1. Server-side source.id search (up to 250 subscribed sources in batches of 50)
         if 0 < len(source_ids) <= 250:
             for i in range(0, len(source_ids), 50):
                 if len(articles) >= 25 and len(chapters) >= 25:
@@ -488,11 +466,10 @@ def fetch_25_articles_and_25_chapters(
                             seen_c.add(item["openalex_id"])
                             chapters.append(item)
 
-        # 3. For large catalogs (>250 source_ids), scan top relevance pages locally for articles & book series
+        # 2. For large catalogs (>250 source_ids), scan top relevance pages against subscribed source IDs & ISSNs
         if len(source_ids) > 250 or (not source_ids and issns):
             source_id_set = set(source_ids)
             issn_set = {x.upper() for x in issns}
-            isbn_set = set(clean_isbns)
 
             for pg in (1, 2):
                 if len(articles) >= 25:
@@ -501,22 +478,22 @@ def fetch_25_articles_and_25_chapters(
                 if not pool_a:
                     break
                 for item in pool_a:
-                    if item["openalex_id"] not in seen_a and _matches_subscribed_catalog(item, source_id_set, issn_set, isbn_set):
+                    if item["openalex_id"] not in seen_a and _matches_subscribed_catalog(item, source_id_set, issn_set):
                         item["publisher_match"] = "Verified Requested Publisher" if pub_filters else "Subscribed Holding"
                         seen_a.add(item["openalex_id"])
                         articles.append(item)
                         if len(articles) >= 25:
                             break
 
-            for pg in (1, 2):
+            for pg in (1, 2, 3):
                 if len(chapters) >= 25:
                     break
                 pool_c = _query_openalex(search_query, [all_chap_types] + all_extra_filters, 200, mailto, page=pg)
                 if not pool_c:
                     break
                 for item in pool_c:
-                    if item["openalex_id"] not in seen_c and _matches_subscribed_catalog(item, source_id_set, issn_set, isbn_set):
-                        item["publisher_match"] = "Subscribed Series / ISBN"
+                    if item["openalex_id"] not in seen_c and _matches_subscribed_catalog(item, source_id_set, issn_set):
+                        item["publisher_match"] = "Subscribed Series / Source"
                         seen_c.add(item["openalex_id"])
                         chapters.append(item)
                         if len(chapters) >= 25:
@@ -947,7 +924,6 @@ smtp_port = int(get_secret("SMTP_PORT", "465"))
 smtp_user = get_secret("SMTP_USER", "")
 smtp_pass = get_secret("SMTP_PASSWORD", "")
 
-# Read Gmail magic-link parameters (?course=...&level=...&auto_report=1)
 qp = st.query_params
 url_course = qp.get("course", "")
 url_level = qp.get("level", "")
@@ -1388,7 +1364,6 @@ if "portal_results" in st.session_state:
         "issn_l", "type", "authors", "citations", "is_oa", "doi", "url", "openalex_id"
     ]
 
-    # Build unified Single-Sheet Master Curriculum Report across all sections, tiers, articles & book chapters
     master_rows = []
     tier_labels = [
         ("subscribed", "1. Subscribed Holding"),
