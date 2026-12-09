@@ -8,6 +8,7 @@ import datetime
 import requests
 import pandas as pd
 import streamlit as st
+from urllib.parse import quote_plus
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import List, Literal, Tuple, Optional, Dict, Set
@@ -451,35 +452,47 @@ def fetch_25_articles_and_25_chapters(
         articles, chapters = [], []
         seen_a, seen_c = set(), set()
 
-        if 0 < len(source_ids) <= 50:
-            sub_filter = f"primary_location.source.id:{'|'.join(source_ids)}"
-            for item in _query_openalex(search_query, [all_art_types, sub_filter] + all_extra_filters, 25, mailto):
-                if item["openalex_id"] not in seen_a:
-                    item["publisher_match"] = "Verified Requested Publisher" if pub_filters else "All Publishers"
-                    seen_a.add(item["openalex_id"])
-                    articles.append(item)
-            ch_batch, _, _ = _fetch_chapters_with_transparent_fallback(
-                search_query, [all_chap_types, sub_filter] + date_filters, pub_filters, pub_names_list, 25, mailto
+        # 1. Server-side batched ISBN search across ALL subscribed ISBNs (50 per OpenAlex filter call)
+        clean_isbns = sorted(list({re.sub(r"[^0-9X]", "", x.upper()) for x in isbns if x}))
+        for i in range(0, len(clean_isbns), 50):
+            if len(chapters) >= 25:
+                break
+            isbn_batch = clean_isbns[i:i+50]
+            isbn_filter = f"biblio.isbn:{'|'.join(isbn_batch)}"
+            batch_chaps = _query_openalex(
+                search_query, [all_chap_types, isbn_filter] + all_extra_filters, 25 - len(chapters), mailto
             )
-            for item in ch_batch:
+            for item in batch_chaps:
                 if item["openalex_id"] not in seen_c:
+                    item["publisher_match"] = "Verified Subscribed ISBN"
                     seen_c.add(item["openalex_id"])
                     chapters.append(item)
 
-        if 0 < len(isbns) <= 50 and len(chapters) < 25:
-            isbn_filter = f"biblio.isbn:{'|'.join(isbns)}"
-            ch_batch, _, _ = _fetch_chapters_with_transparent_fallback(
-                search_query, [all_chap_types, isbn_filter] + date_filters, pub_filters, pub_names_list, 25 - len(chapters), mailto
-            )
-            for item in ch_batch:
-                if item["openalex_id"] not in seen_c:
-                    seen_c.add(item["openalex_id"])
-                    chapters.append(item)
+        # 2. Server-side source.id search (direct if <=50, or batched if <=250; otherwise fast pool scan + batched chapters)
+        if 0 < len(source_ids) <= 250:
+            for i in range(0, len(source_ids), 50):
+                if len(articles) >= 25 and len(chapters) >= 25:
+                    break
+                sid_batch = source_ids[i:i+50]
+                sub_filter = f"primary_location.source.id:{'|'.join(sid_batch)}"
+                if len(articles) < 25:
+                    for item in _query_openalex(search_query, [all_art_types, sub_filter] + all_extra_filters, 25 - len(articles), mailto):
+                        if item["openalex_id"] not in seen_a:
+                            item["publisher_match"] = "Verified Requested Publisher" if pub_filters else "Subscribed Holding"
+                            seen_a.add(item["openalex_id"])
+                            articles.append(item)
+                if len(chapters) < 25:
+                    for item in _query_openalex(search_query, [all_chap_types, sub_filter] + all_extra_filters, 25 - len(chapters), mailto):
+                        if item["openalex_id"] not in seen_c:
+                            item["publisher_match"] = "Subscribed Series / Source"
+                            seen_c.add(item["openalex_id"])
+                            chapters.append(item)
 
-        if len(source_ids) > 50 or len(issns) > 50 or len(isbns) > 50 or (not source_ids and issns):
+        # 3. For large catalogs (>250 source_ids), scan top relevance pages locally for articles & book series
+        if len(source_ids) > 250 or (not source_ids and issns):
             source_id_set = set(source_ids)
             issn_set = {x.upper() for x in issns}
-            isbn_set = {re.sub(r"[^0-9X]", "", x.upper()) for x in isbns}
+            isbn_set = set(clean_isbns)
 
             for pg in (1, 2):
                 if len(articles) >= 25:
@@ -489,7 +502,7 @@ def fetch_25_articles_and_25_chapters(
                     break
                 for item in pool_a:
                     if item["openalex_id"] not in seen_a and _matches_subscribed_catalog(item, source_id_set, issn_set, isbn_set):
-                        item["publisher_match"] = "Verified Requested Publisher" if pub_filters else "All Publishers"
+                        item["publisher_match"] = "Verified Requested Publisher" if pub_filters else "Subscribed Holding"
                         seen_a.add(item["openalex_id"])
                         articles.append(item)
                         if len(articles) >= 25:
@@ -498,21 +511,20 @@ def fetch_25_articles_and_25_chapters(
             for pg in (1, 2):
                 if len(chapters) >= 25:
                     break
-                pool_c, _, _ = _fetch_chapters_with_transparent_fallback(
-                    search_query, [all_chap_types] + date_filters, pub_filters, pub_names_list, 200, mailto, page=pg
-                )
+                pool_c = _query_openalex(search_query, [all_chap_types] + all_extra_filters, 200, mailto, page=pg)
                 if not pool_c:
                     break
                 for item in pool_c:
                     if item["openalex_id"] not in seen_c and _matches_subscribed_catalog(item, source_id_set, issn_set, isbn_set):
+                        item["publisher_match"] = "Subscribed Series / ISBN"
                         seen_c.add(item["openalex_id"])
                         chapters.append(item)
                         if len(chapters) >= 25:
                             break
 
         chapters = chapters[:25]
-        chap_stats["exact"] = sum(1 for c in chapters if c.get("publisher_match") == "Verified Requested Publisher")
-        chap_stats["fallback"] = sum(1 for c in chapters if str(c.get("publisher_match", "")).startswith("Fallback:"))
+        chap_stats["exact"] = len(chapters)
+        chap_stats["fallback"] = 0
         return articles[:25], chapters, chap_stats
 
     if student_level == "Undergraduate":
@@ -754,7 +766,8 @@ def build_clickable_html_bulletin(
     period_label: str,
     portal_url: str,
     sections: List[Tuple[str, str, List[dict]]],
-    custom_note: str = ""
+    custom_note: str = "",
+    magic_report_url: str = ""
 ) -> str:
     def render_cards(items: List[dict], accent_hex: str) -> str:
         blocks = []
@@ -788,11 +801,13 @@ def build_clickable_html_bulletin(
         """)
 
     note_html = f"<p style='margin:6px 0 0 0;font-size:13px;color:#dbeafe;'>{custom_note}</p>" if custom_note else ""
+    primary_cta = magic_report_url or portal_url
+    cta_label = "📊 Generate Single-Sheet Report for All Syllabus Sections &rarr;" if magic_report_url else "Open Live Academic Discovery Portal &rarr;"
     cta_html = (
         f"<div style='text-align:center;margin-top:20px;'>"
-        f"<a href='{portal_url}' target='_blank' style='background:#14345c;color:#ffffff;padding:11px 22px;border-radius:6px;font-weight:700;font-size:13px;text-decoration:none;'>"
-        f"Open Live Academic Discovery Portal &rarr;</a></div>"
-        if portal_url else ""
+        f"<a href='{primary_cta}' target='_blank' style='background:#14345c;color:#ffffff;padding:12px 22px;border-radius:6px;font-weight:700;font-size:13px;text-decoration:none;display:inline-block;'>"
+        f"{cta_label}</a></div>"
+        if primary_cta else ""
     )
 
     return f"""
@@ -829,6 +844,12 @@ def send_html_digest_email(
     with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=20) as server:
         server.login(smtp_user, smtp_pass)
         server.sendmail(smtp_user, [recipient_email], msg.as_string())
+
+def build_magic_course_report_url(portal_url: str, course_name: str, student_level: str) -> str:
+    if not portal_url:
+        return ""
+    base = portal_url.rstrip("/")
+    return f"{base}/?course={quote_plus(course_name)}&level={quote_plus(student_level)}&auto_report=1"
 
 def generate_course_weekly_digest_html(
     institute_name: str,
@@ -902,13 +923,16 @@ def generate_course_weekly_digest_html(
         ("🌐 Global OpenAlex Research & Book Chapter Highlights", "#7c2d12", global_picks[:6]),
     ]
 
+    magic_link = build_magic_course_report_url(portal_url, course_name, student_level)
+
     return build_clickable_html_bulletin(
         institute_name=institute_name,
         bulletin_title=f"Weekly Syllabus Digest: {course_name}",
         period_label=f"Automated Weekly Curriculum Alert ({student_level})",
         portal_url=portal_url,
         sections=digest_sections,
-        custom_note="Curated articles and book chapters mapped directly to your active course modules."
+        custom_note="Click any title below or click the button at the bottom to auto-generate your single-sheet report for all syllabus sections.",
+        magic_report_url=magic_link
     )
 
 catalog = load_catalog()
@@ -922,6 +946,12 @@ smtp_host = get_secret("SMTP_HOST", "smtp.gmail.com")
 smtp_port = int(get_secret("SMTP_PORT", "465"))
 smtp_user = get_secret("SMTP_USER", "")
 smtp_pass = get_secret("SMTP_PASSWORD", "")
+
+# Read Gmail magic-link parameters (?course=...&level=...&auto_report=1)
+qp = st.query_params
+url_course = qp.get("course", "")
+url_level = qp.get("level", "")
+auto_run_from_link = qp.get("auto_report", "") == "1"
 
 with st.sidebar:
     st.header("🏛️ Institutional Status")
@@ -1088,7 +1118,7 @@ st.markdown(
 with st.expander("📬 Student Weekly Inbox Alert — Subscribe Your Course Syllabus to Your Email", expanded=False):
     st.caption(
         "Select your course uploaded by the library and enter your email address to receive one automated weekly email "
-        "with clickable research articles and book chapters mapped to your syllabus."
+        "with clickable research articles, book chapters, and a 1-click magic link to generate your full single-sheet curriculum report."
     )
     sub_col1, sub_col2, sub_col3, sub_col4 = st.columns([1.4, 1.3, 1.0, 0.9])
     avail_courses = sorted(list(catalog.get("courses", {}).keys()))
@@ -1127,20 +1157,25 @@ with st.expander("📬 Student Weekly Inbox Alert — Subscribe Your Course Syll
                 save_subscribers(updated_subs)
                 st.success(f"Subscribed **{sub_email.strip()}** to weekly digests for **{sub_course}**!")
 
+level_options = ["All Levels (General)", "Undergraduate", "Postgraduate", "Researcher/PhD"]
+default_lvl_idx = level_options.index(url_level) if url_level in level_options else 0
+
+course_options = ["All Courses / General Search"] + sorted(list(catalog.get("courses", {}).keys()))
+default_crs_idx = course_options.index(url_course) if url_course in course_options else 0
+
 col_lvl, col_crs, col_time = st.columns([1.1, 1.3, 1.0])
 with col_lvl:
     student_level = st.selectbox(
         "Academic Level (Optional)",
-        options=["All Levels (General)", "Undergraduate", "Postgraduate", "Researcher/PhD"],
-        index=0
+        options=level_options,
+        index=default_lvl_idx
     )
 
-course_options = ["All Courses / General Search"] + sorted(list(catalog.get("courses", {}).keys()))
 with col_crs:
     selected_course = st.selectbox(
         "Course / Syllabus (Optional)",
         options=course_options,
-        index=0
+        index=default_crs_idx
     )
 
 with col_time:
@@ -1149,6 +1184,10 @@ with col_time:
         options=["Any Year (or Query-Based)", "Last 1 Year", "Last 2 Years", "Last 5 Years"],
         index=0
     )
+
+if selected_course != "All Courses / General Search" and default_portal_url:
+    magic_share_url = build_magic_course_report_url(default_portal_url, selected_course, student_level)
+    st.info(f"🔗 **1-Click Student Magic Link for `{selected_course}`:** `{magic_share_url}` — Paste this link in any Gmail message to auto-generate a single-sheet report across all syllabus sections on click.")
 
 layman_question = st.text_area(
     "Ask your question or enter a topic in simple everyday language (leave blank to load full selected course modules):",
@@ -1163,7 +1202,16 @@ level_prompt_guide = {
     "Researcher/PhD": "Target granular empirical methods, state-of-the-art techniques, and specialized research terminology."
 }[student_level]
 
-if st.button("🚀 Discover Articles & Book Chapters", type="primary", use_container_width=True):
+should_auto_run = (
+    auto_run_from_link
+    and selected_course != "All Courses / General Search"
+    and not st.session_state.get("auto_ran_url_done", False)
+)
+
+if st.button("🚀 Discover Articles & Book Chapters", type="primary", use_container_width=True) or should_auto_run:
+    if should_auto_run:
+        st.session_state["auto_ran_url_done"] = True
+
     has_question = bool(layman_question and layman_question.strip())
     has_course = selected_course != "All Courses / General Search"
 
@@ -1340,8 +1388,41 @@ if "portal_results" in st.session_state:
         "issn_l", "type", "authors", "citations", "is_oa", "doi", "url", "openalex_id"
     ]
 
+    # Build unified Single-Sheet Master Curriculum Report across all sections, tiers, articles & book chapters
+    master_rows = []
+    tier_labels = [
+        ("subscribed", "1. Subscribed Holding"),
+        ("open_access", "2. Open Access"),
+        ("whole_openalex", "3. Global OpenAlex")
+    ]
+    all_modules_order = list(results["whole_openalex"].keys())
+    for mod_name in all_modules_order:
+        for tier_key, tier_display in tier_labels:
+            payload = results[tier_key].get(mod_name, {})
+            for rank, item in enumerate(payload.get("articles", []), 1):
+                clean_row = {k: item.get(k, "") for k in EXPORT_COLS}
+                master_rows.append({
+                    "Curriculum_Section": mod_name,
+                    "Access_Source": tier_display,
+                    "Content_Type": "Article",
+                    "Rank": rank,
+                    **clean_row
+                })
+            for rank, item in enumerate(payload.get("chapters", []), 1):
+                clean_row = {k: item.get(k, "") for k in EXPORT_COLS}
+                master_rows.append({
+                    "Curriculum_Section": mod_name,
+                    "Access_Source": tier_display,
+                    "Content_Type": "Book Chapter / eBook",
+                    "Rank": rank,
+                    **clean_row
+                })
+
+    df_master = pd.DataFrame(master_rows)
+
     excel_buffer = io.BytesIO()
     with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
+        df_master.to_excel(writer, sheet_name="0_Single_Master_Report", index=False)
         for tier_key, sheet_prefix in [
             ("subscribed", "1_Subscribed"),
             ("open_access", "2_OpenAccess"),
@@ -1372,18 +1453,66 @@ if "portal_results" in st.session_state:
             pd.DataFrame(rows).to_excel(writer, sheet_name=sheet_prefix, index=False)
 
     st.download_button(
-        label="📥 Download Complete Verification & Curriculum Report (.xlsx)",
+        label="📥 Download Single-Sheet & Full Curriculum Report (.xlsx)",
         data=excel_buffer.getvalue(),
-        file_name=f"{re.sub(r'[^A-Za-z0-9]+', '_', result_title)}_Discovery.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        file_name=f"{re.sub(r'[^A-Za-z0-9]+', '_', result_title)}_Curriculum_Report.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary"
     )
 
-    tab_sub, tab_oa, tab_all, tab_infographic = st.tabs([
+    tab_master, tab_sub, tab_oa, tab_all, tab_infographic = st.tabs([
+        "📊 0. Single-Sheet Master Report (All Sections)",
         "🏛️ 1. Subscribed Content (25 + 25)",
         "🔓 2. Open Access Only (25 + 25)",
         "🌐 3. Whole OpenAlex (25 + 25)",
         "🎨 4. Marketing Infographic Flyer (Clickable PDF & Email)"
     ])
+
+    with tab_master:
+        st.subheader("📊 Unified Single-Sheet Curriculum Report (Articles & Book Chapters by Section)")
+        if not df_master.empty:
+            m_c1, m_c2, m_c3 = st.columns(3)
+            with m_c1:
+                sec_filter = st.multiselect(
+                    "Filter by Curriculum Section",
+                    options=sorted(df_master["Curriculum_Section"].unique()),
+                    default=sorted(df_master["Curriculum_Section"].unique()),
+                    key="master_sec_filter"
+                )
+            with m_c2:
+                src_filter = st.multiselect(
+                    "Filter by Access Source",
+                    options=sorted(df_master["Access_Source"].unique()),
+                    default=sorted(df_master["Access_Source"].unique()),
+                    key="master_src_filter"
+                )
+            with m_c3:
+                type_filter = st.multiselect(
+                    "Filter by Content Type",
+                    options=sorted(df_master["Content_Type"].unique()),
+                    default=sorted(df_master["Content_Type"].unique()),
+                    key="master_type_filter"
+                )
+            filtered_master = df_master[
+                df_master["Curriculum_Section"].isin(sec_filter)
+                & df_master["Access_Source"].isin(src_filter)
+                & df_master["Content_Type"].isin(type_filter)
+            ].copy()
+            filtered_master.index = range(1, len(filtered_master) + 1)
+            master_show_cols = [
+                "Curriculum_Section", "Access_Source", "Content_Type", "title",
+                "publisher", "venue", "year", "authors", "is_oa", "doi", "url"
+            ]
+            st.dataframe(
+                filtered_master[master_show_cols],
+                column_config={
+                    "url": st.column_config.LinkColumn("Read / Link"),
+                    "doi": st.column_config.LinkColumn("DOI")
+                },
+                use_container_width=True
+            )
+        else:
+            st.info("No items retrieved for this report.")
 
     DISPLAY_COLS = [
         "title", "syllabus_section", "publisher_match", "publication_date", "year", "publisher", "venue",
