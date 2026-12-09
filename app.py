@@ -296,9 +296,7 @@ def _fetch_chapters_with_publisher_fallback(
     mailto: str,
     page: int = 1
 ) -> List[dict]:
-    # 1. Try strict source host_organization_lineage filter first
     results = _query_openalex(search_query, base_chap_filters + pub_filters, per_page, mailto, page=page)
-    # 2. OpenAlex leaves primary_location.source blank on many book chapters; fallback to publisher-aware full-text search
     if pub_filters and publisher_names and len(results) < per_page:
         seen = {r["openalex_id"] for r in results}
         pub_terms = " OR ".join(f'"{p}"' for p in publisher_names)
@@ -340,7 +338,6 @@ def fetch_25_articles_and_25_chapters(
     all_extra_filters = date_filters + pub_filters
     pub_names_list = publisher_names or []
 
-    # Tier 1: Subscribed Content — supports 10,000+ journals & thousands of e-books across all document types
     if tier == "subscribed":
         if not source_ids and not issns and not isbns:
             return [], []
@@ -814,4 +811,148 @@ if st.button("🚀 Discover Articles & Book Chapters", type="primary", use_conta
                     item["syllabus_section"] = sec_label
 
             all_data[tier_key][mod_label] = {
-                "query
+                "query": query_str,
+                "from_date": active_from_date,
+                "to_date": active_to_date,
+                "publisher": pub_display_joined,
+                "articles": arts,
+                "chapters": chaps
+            }
+            step_count += 1
+            progress.progress(step_count / total_steps, text=f"Processed {mod_label} ({tier_key})...")
+
+    if has_question and courses_dict and api_key:
+        progress.progress(0.95, text="Mapping each result to its exact syllabus / curriculum section...")
+        client = genai.Client(api_key=api_key)
+        all_retrieved_items = []
+        for tier_key in ["subscribed", "open_access", "whole_openalex"]:
+            for payload in all_data[tier_key].values():
+                all_retrieved_items.extend(payload["articles"])
+                all_retrieved_items.extend(payload["chapters"])
+        annotate_results_with_syllabus_sections(client, all_retrieved_items, courses_dict, selected_course)
+
+    progress.empty()
+    st.session_state["portal_results"] = all_data
+    st.session_state["result_title"] = result_title
+    st.session_state["has_subs"] = bool(source_ids or issns or isbns)
+
+if "portal_results" in st.session_state:
+    results = st.session_state["portal_results"]
+    result_title = st.session_state["result_title"]
+    has_subs = st.session_state["has_subs"]
+
+    EXPORT_COLS = [
+        "title", "syllabus_section", "publication_date", "year", "publisher", "venue",
+        "issn_l", "type", "authors", "citations", "is_oa", "doi", "url", "openalex_id"
+    ]
+
+    excel_buffer = io.BytesIO()
+    with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
+        for tier_key, sheet_prefix in [
+            ("subscribed", "1_Subscribed"),
+            ("open_access", "2_OpenAccess"),
+            ("whole_openalex", "3_WholeOpenAlex")
+        ]:
+            rows = []
+            for mod_name, payload in results[tier_key].items():
+                for rank, item in enumerate(payload["articles"], 1):
+                    clean_row = {k: item.get(k, "") for k in EXPORT_COLS}
+                    rows.append({
+                        "Topic / Module": mod_name,
+                        "Category": "Article",
+                        "Rank": rank,
+                        "Applied_From_Date": payload.get("from_date", ""),
+                        "Applied_Publisher_Filter": payload.get("publisher", ""),
+                        **clean_row
+                    })
+                for rank, item in enumerate(payload["chapters"], 1):
+                    clean_row = {k: item.get(k, "") for k in EXPORT_COLS}
+                    rows.append({
+                        "Topic / Module": mod_name,
+                        "Category": "Book Chapter",
+                        "Rank": rank,
+                        "Applied_From_Date": payload.get("from_date", ""),
+                        "Applied_Publisher_Filter": payload.get("publisher", ""),
+                        **clean_row
+                    })
+            pd.DataFrame(rows).to_excel(writer, sheet_name=sheet_prefix, index=False)
+
+    st.download_button(
+        label="📥 Download Complete Verification & Curriculum Report (.xlsx)",
+        data=excel_buffer.getvalue(),
+        file_name=f"{re.sub(r'[^A-Za-z0-9]+', '_', result_title)}_Discovery.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+
+    tab_sub, tab_oa, tab_all = st.tabs([
+        "🏛️ 1. Subscribed Content (25 + 25)",
+        "🔓 2. Open Access Only (25 + 25)",
+        "🌐 3. Whole OpenAlex (25 + 25)"
+    ])
+
+    DISPLAY_COLS = [
+        "title", "syllabus_section", "publication_date", "year", "publisher", "venue",
+        "issn_l", "type", "authors", "citations", "is_oa", "doi", "url"
+    ]
+
+    def render_tier_tab(tab_container, tier_key: str):
+        with tab_container:
+            if tier_key == "subscribed" and not has_subs:
+                st.warning(
+                    "No Subscribed Holdings have been uploaded by the Librarian yet. "
+                    "Explore **Tab 2 (Open Access Only)** and **Tab 3 (Whole OpenAlex)** below, "
+                    "or unlock **Librarian / Admin Setup** in the sidebar to upload subscribed ISSN/ISBN files."
+                )
+                return
+
+            modules = list(results[tier_key].keys())
+            selected_mod = st.selectbox("Select Topic / Syllabus Module", options=modules, key=f"select_{tier_key}")
+            mod_data = results[tier_key][selected_mod]
+
+            meta_line = f"Academic Keywords: `{mod_data['query']}`"
+            if mod_data.get("from_date"):
+                meta_line += f"  |  From Date: `{mod_data['from_date']}`"
+            if mod_data.get("publisher"):
+                meta_line += f"  |  Publisher: `{mod_data['publisher']}`"
+            st.caption(meta_line)
+
+            sub_art_tab, sub_chap_tab = st.tabs([
+                f"📄 Top 25 Articles ({len(mod_data['articles'])} found)",
+                f"📚 Top 25 Book Chapters ({len(mod_data['chapters'])} found)"
+            ])
+
+            with sub_art_tab:
+                if mod_data["articles"]:
+                    df_a = pd.DataFrame(mod_data["articles"])[DISPLAY_COLS]
+                    df_a.index = range(1, len(df_a) + 1)
+                    st.dataframe(
+                        df_a,
+                        column_config={
+                            "syllabus_section": st.column_config.TextColumn("Syllabus / Curriculum Section", width="medium"),
+                            "url": st.column_config.LinkColumn("Read / Link"),
+                            "doi": st.column_config.LinkColumn("DOI")
+                        },
+                        use_container_width=True
+                    )
+                else:
+                    st.info("No articles matched this query under the current filter.")
+
+            with sub_chap_tab:
+                if mod_data["chapters"]:
+                    df_c = pd.DataFrame(mod_data["chapters"])[DISPLAY_COLS]
+                    df_c.index = range(1, len(df_c) + 1)
+                    st.dataframe(
+                        df_c,
+                        column_config={
+                            "syllabus_section": st.column_config.TextColumn("Syllabus / Curriculum Section", width="medium"),
+                            "url": st.column_config.LinkColumn("Read / Link"),
+                            "doi": st.column_config.LinkColumn("DOI")
+                        },
+                        use_container_width=True
+                    )
+                else:
+                    st.info("No book chapters matched this query under the current filter.")
+
+    render_tier_tab(tab_sub, "subscribed")
+    render_tier_tab(tab_oa, "open_access")
+    render_tier_tab(tab_all, "whole_openalex")
