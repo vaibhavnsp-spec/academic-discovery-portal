@@ -79,6 +79,7 @@ def load_catalog() -> dict:
             "source_ids": [],
             "issns": [],
             "isbns": [],
+            "holdings_records": [],
             "courses": {}
         }
         if os.path.exists(CATALOG_FILE):
@@ -196,9 +197,10 @@ def extract_syllabus_text(uploaded_file) -> str:
     else:
         raise ValueError("Unsupported file type. Please upload PDF, DOCX, or TXT.")
 
-def parse_multiple_subscription_files(uploaded_files, mailto: str) -> Tuple[List[str], List[str], List[str], int]:
+def parse_multiple_subscription_files(uploaded_files, mailto: str) -> Tuple[List[str], List[str], List[str], List[dict], int]:
     issns = set()
     isbns = set()
+    holdings_records = []
     total_sheets = 0
     issn_pattern = re.compile(r"\b\d{4}-\d{3}[\dXx]\b")
     isbn_pattern = re.compile(r"\b(?:97[89])?\d{9}[\dXx]\b")
@@ -213,6 +215,36 @@ def parse_multiple_subscription_files(uploaded_files, mailto: str) -> Tuple[List
 
         total_sheets += len(dfs)
         for df in dfs:
+            title_cols = [c for c in df.columns if any(k in str(c).lower() for k in ("title", "journal", "book", "publication", "name"))]
+            url_cols = [c for c in df.columns if any(k in str(c).lower() for k in ("url", "link", "http", "access"))]
+            id_cols = [c for c in df.columns if any(k in str(c).lower() for k in ("issn", "isbn", "identifier"))]
+
+            for _, row in df.iterrows():
+                row_title = ""
+                for tc in title_cols:
+                    val = str(row.get(tc) or "").strip()
+                    if val and val.lower() != "nan":
+                        row_title = val
+                        break
+                row_url = ""
+                for uc in url_cols:
+                    val = str(row.get(uc) or "").strip()
+                    if val.startswith("http"):
+                        row_url = val
+                        break
+                row_id = ""
+                for ic in id_cols:
+                    val = str(row.get(ic) or "").strip()
+                    if val and val.lower() != "nan":
+                        row_id = val
+                        break
+                if row_title:
+                    holdings_records.append({
+                        "title": row_title,
+                        "identifier": row_id,
+                        "url": row_url
+                    })
+
             for col in df.columns:
                 col_lower = str(col).lower()
                 for val in df[col].dropna().astype(str):
@@ -249,7 +281,7 @@ def parse_multiple_subscription_files(uploaded_files, mailto: str) -> Tuple[List
         except Exception:
             pass
 
-    return sorted(list(source_ids)), issn_list, sorted(list(isbns)), total_sheets
+    return sorted(list(source_ids)), issn_list, sorted(list(isbns)), holdings_records, total_sheets
 
 def resolve_publisher_ids(publisher_names: List[str], mailto: str) -> Tuple[List[str], List[str], List[str]]:
     resolved_ids = []
@@ -299,7 +331,7 @@ def resolve_author_entity(author_name: str, mailto: str) -> Tuple[str, str]:
         pass
     return "", ""
 
-def resolve_source_entities(source_title: str, mailto: str) -> Tuple[List[str], str]:
+def resolve_source_details(source_title: str, mailto: str) -> Tuple[List[str], Optional[dict]]:
     oa_key = get_secret("OPENALEX_API_KEY", "")
     try:
         params = {"search": source_title.strip(), "per-page": 5, "mailto": mailto}
@@ -309,11 +341,75 @@ def resolve_source_entities(source_title: str, mailto: str) -> Tuple[List[str], 
         if resp.status_code == 200:
             results = resp.json().get("results", [])
             if results:
+                best = results[0]
                 sids = [r.get("id", "").split("/")[-1] for r in results if r.get("id")]
-                return sids, results[0].get("display_name", source_title.strip())
+                best_sid = best.get("id", "").split("/")[-1]
+                all_issns = [x.upper() for x in (best.get("issn") or []) if x]
+                if best.get("issn_l"):
+                    all_issns.append(best.get("issn_l").upper())
+                meta = {
+                    "source_id": best_sid,
+                    "all_source_ids": sids,
+                    "display_name": best.get("display_name", source_title.strip()),
+                    "type": best.get("type", "journal"),
+                    "publisher": best.get("host_organization_name") or "Academic Publisher",
+                    "issn_l": best.get("issn_l") or "",
+                    "all_issns": sorted(list(set(all_issns))),
+                    "homepage_url": best.get("homepage_url") or "",
+                    "openalex_url": best.get("id") or "",
+                    "is_oa": bool(best.get("is_oa")),
+                    "works_count": best.get("works_count", 0)
+                }
+                return sids, meta
     except Exception:
         pass
-    return [], ""
+    return [], None
+
+def check_source_subscription_status(query_text: str, source_meta: Optional[dict], catalog: dict) -> dict:
+    sub_sids = set(catalog.get("source_ids", []))
+    sub_issns = {x.upper() for x in catalog.get("issns", [])}
+    sub_isbns = {re.sub(r"[^0-9X]", "", x.upper()) for x in catalog.get("isbns", []) if x}
+    q_clean = query_text.strip().lower()
+    q_digits = re.sub(r"[^0-9X]", "", query_text.strip().upper())
+
+    matched_record = None
+    for rec in catalog.get("holdings_records", []):
+        rec_title = (rec.get("title") or "").strip().lower()
+        rec_id = re.sub(r"[^0-9X]", "", (rec.get("identifier") or "").upper())
+        if rec_title and (q_clean == rec_title or q_clean in rec_title or (source_meta and source_meta["display_name"].lower() == rec_title)):
+            matched_record = rec
+            break
+        if q_digits and len(q_digits) in (8, 10, 13) and rec_id and q_digits in rec_id:
+            matched_record = rec
+            break
+
+    is_subscribed = False
+    if source_meta:
+        if source_meta.get("source_id") in sub_sids:
+            is_subscribed = True
+        elif any(sid in sub_sids for sid in source_meta.get("all_source_ids", [])):
+            is_subscribed = True
+        elif any(isn in sub_issns for isn in source_meta.get("all_issns", [])):
+            is_subscribed = True
+
+    if q_digits in sub_isbns or query_text.strip().upper() in sub_issns:
+        is_subscribed = True
+    if matched_record:
+        is_subscribed = True
+
+    direct_link = ""
+    if matched_record and matched_record.get("url"):
+        direct_link = matched_record["url"]
+    elif source_meta and source_meta.get("homepage_url"):
+        direct_link = source_meta["homepage_url"]
+    elif source_meta and source_meta.get("openalex_url"):
+        direct_link = source_meta["openalex_url"]
+
+    return {
+        "is_subscribed": is_subscribed,
+        "direct_link": direct_link,
+        "matched_record": matched_record
+    }
 
 def _query_openalex(
     search_query: str,
@@ -1055,10 +1151,15 @@ with st.sidebar:
             )
             if st.button("Process & Save Subscribed Holdings", use_container_width=True) and sub_files:
                 with st.spinner("Scanning all files, sheets, and resolving ISSNs/ISBNs..."):
-                    new_sids, new_issns, new_isbns, sheet_cnt = parse_multiple_subscription_files(sub_files, mailto)
+                    new_sids, new_issns, new_isbns, new_records, sheet_cnt = parse_multiple_subscription_files(sub_files, mailto)
                     catalog["source_ids"] = sorted(list(set(catalog.get("source_ids", []) + new_sids)))
                     catalog["issns"] = sorted(list(set(catalog.get("issns", []) + new_issns)))
                     catalog["isbns"] = sorted(list(set(catalog.get("isbns", []) + new_isbns)))
+                    existing_titles = {r.get("title", "").lower() for r in catalog.get("holdings_records", [])}
+                    for rec in new_records:
+                        if rec["title"].lower() not in existing_titles:
+                            catalog.setdefault("holdings_records", []).append(rec)
+                            existing_titles.add(rec["title"].lower())
                     save_catalog(catalog)
                 tot_j = max(len(catalog["source_ids"]), len(catalog["issns"]))
                 st.success(f"Scanned {len(sub_files)} file(s) ({sheet_cnt} sheet(s)). Total: {tot_j:,} journals, {len(catalog['isbns']):,} ISBNs.")
@@ -1167,6 +1268,7 @@ with st.sidebar:
                     "source_ids": [],
                     "issns": [],
                     "isbns": [],
+                    "holdings_records": [],
                     "courses": {}
                 })
                 st.rerun()
@@ -1280,7 +1382,7 @@ mode_placeholders = {
         "e.g., Attention Is All You Need"
     ),
     "Journal / eBook Source Title": (
-        "Enter Journal Name, Book Series, or eBook Title (e.g., Nature, Science, Lecture Notes in Computer Science):",
+        "Enter Journal Name, Book Series, or eBook Title / ISBN (e.g., Nature, Science, Journal of Biological Chemistry):",
         "e.g., Journal of Biological Chemistry"
     ),
     "Author Name": (
@@ -1347,6 +1449,7 @@ if st.button("🚀 Discover Articles & Book Chapters", type="primary", use_conta
     bypass_level = False
     effective_level = student_level
     level_prompt_guide = LEVEL_CONFIGS[effective_level]["prompt_guide"]
+    source_card_payload = None
 
     if search_mode == "DOI Lookup":
         clean_doi = re.sub(r"^https?://(dx\.)?doi\.org/", "", raw_input, flags=re.IGNORECASE).strip()
@@ -1365,14 +1468,26 @@ if st.button("🚀 Discover Articles & Book Chapters", type="primary", use_conta
         summary_note = f"Direct title search matching **`{raw_input}`** across articles and book chapters."
 
     elif search_mode == "Journal / eBook Source Title":
-        matched_sids, canonical_src = resolve_source_entities(raw_input, mailto)
-        if not matched_sids:
-            st.error(f"Could not find a journal or book source matching **'{raw_input}'** in OpenAlex.")
+        matched_sids, src_meta = resolve_source_details(raw_input, mailto)
+        sub_check = check_source_subscription_status(raw_input, src_meta, catalog)
+
+        if not matched_sids and not sub_check["is_subscribed"]:
+            st.error(f"Could not find a journal or eBook source matching **'{raw_input}'** in OpenAlex or your Subscribed Holdings.")
             st.stop()
+
+        canonical_src = src_meta["display_name"] if src_meta else (
+            sub_check["matched_record"]["title"] if sub_check["matched_record"] else raw_input
+        )
         result_title = f"Source: {canonical_src}"
-        search_items = [(result_title, "")]
-        extra_biblio_filters = [f"primary_location.source.id:{'|'.join(matched_sids)}"]
-        summary_note = f"Showing top articles and book chapters published in **`{canonical_src}`** (OpenAlex Source IDs: `{', '.join(matched_sids)}`)."
+        source_card_payload = {
+            "title": canonical_src,
+            "meta": src_meta,
+            "sub_check": sub_check
+        }
+        if matched_sids:
+            search_items = [(result_title, "")]
+            extra_biblio_filters = [f"primary_location.source.id:{'|'.join(matched_sids)}"]
+        summary_note = f"Direct Journal / eBook source lookup for **`{canonical_src}`**."
 
     elif search_mode == "Author Name":
         auth_id, canonical_auth = resolve_author_entity(raw_input, mailto)
@@ -1469,69 +1584,133 @@ if st.button("🚀 Discover Articles & Book Chapters", type="primary", use_conta
     st.success(banner_text)
 
     all_data = {"subscribed": {}, "open_access": {}, "whole_openalex": {}}
-    progress = st.progress(0, text="Searching Subscribed Holdings, Open Access, and Whole OpenAlex...")
-    total_steps = max(len(search_items) * 3, 1)
-    step_count = 0
+    if search_items:
+        progress = st.progress(0, text="Searching Subscribed Holdings, Open Access, and Whole OpenAlex...")
+        total_steps = max(len(search_items) * 3, 1)
+        step_count = 0
 
-    pub_display_joined = " | ".join(resolved_pub_names)
-    for mod_label, query_str in search_items:
-        for tier_key in ["subscribed", "open_access", "whole_openalex"]:
-            arts, chaps, chap_stats = fetch_25_articles_and_25_chapters(
-                search_query=query_str,
-                student_level=effective_level,
-                tier=tier_key,
-                source_ids=source_ids,
-                issns=issns,
-                isbns=isbns,
-                mailto=mailto,
-                from_date=active_from_date,
-                to_date=active_to_date,
-                publisher_ids=resolved_pub_ids,
-                publisher_names=resolved_pub_names,
-                extra_openalex_filters=extra_biblio_filters,
-                bypass_level_restrictions=bypass_level
-            )
-            if not has_question and has_course:
-                mod_meta = next((m for m in courses_dict.get(selected_course, []) if m["label"] == mod_label), None)
-                sec_label = f"{mod_label} — {', '.join(mod_meta['concepts'][:3])}" if mod_meta else mod_label
-                for item in arts + chaps:
-                    item["syllabus_section"] = sec_label
+        pub_display_joined = " | ".join(resolved_pub_names)
+        for mod_label, query_str in search_items:
+            for tier_key in ["subscribed", "open_access", "whole_openalex"]:
+                arts, chaps, chap_stats = fetch_25_articles_and_25_chapters(
+                    search_query=query_str,
+                    student_level=effective_level,
+                    tier=tier_key,
+                    source_ids=source_ids,
+                    issns=issns,
+                    isbns=isbns,
+                    mailto=mailto,
+                    from_date=active_from_date,
+                    to_date=active_to_date,
+                    publisher_ids=resolved_pub_ids,
+                    publisher_names=resolved_pub_names,
+                    extra_openalex_filters=extra_biblio_filters,
+                    bypass_level_restrictions=bypass_level
+                )
+                if not has_question and has_course:
+                    mod_meta = next((m for m in courses_dict.get(selected_course, []) if m["label"] == mod_label), None)
+                    sec_label = f"{mod_label} — {', '.join(mod_meta['concepts'][:3])}" if mod_meta else mod_label
+                    for item in arts + chaps:
+                        item["syllabus_section"] = sec_label
 
-            all_data[tier_key][mod_label] = {
-                "query": query_str or raw_input,
-                "level_profile": "Direct Bibliographic Lookup" if bypass_level else f"{effective_level} ({lvl_profile['badge_desc']})",
-                "from_date": display_from,
-                "to_date": active_to_date,
-                "publisher": pub_display_joined,
-                "articles": arts,
-                "chapters": chaps,
-                "chap_exact_count": chap_stats.get("exact", 0),
-                "chap_fallback_count": chap_stats.get("fallback", 0)
-            }
-            step_count += 1
-            progress.progress(step_count / total_steps, text=f"Processed {mod_label} ({tier_key})...")
+                all_data[tier_key][mod_label] = {
+                    "query": query_str or raw_input,
+                    "level_profile": "Direct Bibliographic Lookup" if bypass_level else f"{effective_level} ({lvl_profile['badge_desc']})",
+                    "from_date": display_from,
+                    "to_date": active_to_date,
+                    "publisher": pub_display_joined,
+                    "articles": arts,
+                    "chapters": chaps,
+                    "chap_exact_count": chap_stats.get("exact", 0),
+                    "chap_fallback_count": chap_stats.get("fallback", 0)
+                }
+                step_count += 1
+                progress.progress(step_count / total_steps, text=f"Processed {mod_label} ({tier_key})...")
 
-    if has_question and courses_dict and api_key:
-        progress.progress(0.95, text="Mapping each result to its exact syllabus / curriculum section...")
-        client = genai.Client(api_key=api_key)
-        all_retrieved_items = []
-        for tier_key in ["subscribed", "open_access", "whole_openalex"]:
-            for payload in all_data[tier_key].values():
-                all_retrieved_items.extend(payload["articles"])
-                all_retrieved_items.extend(payload["chapters"])
-        annotate_results_with_syllabus_sections(client, all_retrieved_items, courses_dict, selected_course)
+        if has_question and courses_dict and api_key:
+            progress.progress(0.95, text="Mapping each result to its exact syllabus / curriculum section...")
+            client = genai.Client(api_key=api_key)
+            all_retrieved_items = []
+            for tier_key in ["subscribed", "open_access", "whole_openalex"]:
+                for payload in all_data[tier_key].values():
+                    all_retrieved_items.extend(payload["articles"])
+                    all_retrieved_items.extend(payload["chapters"])
+            annotate_results_with_syllabus_sections(client, all_retrieved_items, courses_dict, selected_course)
 
-    progress.empty()
+        progress.empty()
+
     if st.session_state.get("last_openalex_error"):
         st.warning(st.session_state.pop("last_openalex_error"))
     st.session_state["portal_results"] = all_data
     st.session_state["result_title"] = result_title
     st.session_state["has_subs"] = bool(source_ids or issns or isbns)
+    st.session_state["source_card_payload"] = source_card_payload
 
 if "portal_results" in st.session_state:
     results = st.session_state["portal_results"]
     result_title = st.session_state["result_title"]
     has_subs = st.session_state["has_subs"]
+    source_card = st.session_state.get("source_card_payload")
+
+    # Render single direct-access card when searching for a specific Journal or eBook
+    if source_card:
+        sc_title = source_card["title"]
+        sc_meta = source_card.get("meta") or {}
+        sc_sub = source_card.get("sub_check") or {}
+        is_sub = sc_sub.get("is_subscribed", False)
+        direct_url = sc_sub.get("direct_link") or ""
+        pub_label = sc_meta.get("publisher", "Institutional Holding")
+        issn_label = sc_meta.get("issn_l") or (sc_sub.get("matched_record") or {}).get("identifier") or "N/A"
+        src_type_label = (sc_meta.get("type") or "Journal / eBook").title()
+        works_cnt = sc_meta.get("works_count", 0)
+
+        if is_sub:
+            btn_html = (
+                f"<a href='{direct_url}' target='_blank' style='display:inline-block;background:#166534;color:#ffffff;"
+                f"font-weight:700;font-size:14px;padding:10px 18px;border-radius:6px;text-decoration:none;margin-top:8px;'>"
+                f"🏛️ Open Subscribed {src_type_label} Directly &rarr;</a>"
+                if direct_url else "<span style='color:#166534;font-weight:700;'>✅ Included in Institutional Subscription</span>"
+            )
+            st.markdown(
+                f"""
+                <div style="background:#f0fdf4;border:2px solid #22c55e;border-radius:10px;padding:16px 20px;margin:10px 0 16px 0;">
+                  <div style="font-size:12px;font-weight:700;color:#166534;text-transform:uppercase;letter-spacing:0.6px;">
+                    ✅ Subscribed by {catalog.get('institute_name', 'Institutional Library')} &bull; Direct Single-Link Access
+                  </div>
+                  <div style="font-size:19px;font-weight:700;color:#0f172a;margin:4px 0;">{sc_title}</div>
+                  <div style="font-size:13px;color:#334155;">
+                    <strong>Publisher:</strong> {pub_label} &nbsp;|&nbsp; <strong>Type:</strong> {src_type_label} &nbsp;|&nbsp;
+                    <strong>ISSN / ID:</strong> {issn_label} &nbsp;|&nbsp; <strong>Indexed Works:</strong> {works_cnt:,}
+                  </div>
+                  {btn_html}
+                </div>
+                """,
+                unsafe_allow_html=True
+            )
+        else:
+            oa_badge = "🔓 Open Access Venue" if sc_meta.get("is_oa") else "ℹ️ Not in Subscribed Holdings"
+            btn_html = (
+                f"<a href='{direct_url}' target='_blank' style='display:inline-block;background:#1e40af;color:#ffffff;"
+                f"font-weight:700;font-size:13px;padding:8px 16px;border-radius:6px;text-decoration:none;margin-top:8px;'>"
+                f"🌐 Visit Publisher / OpenAlex Source Page &rarr;</a>"
+                if direct_url else ""
+            )
+            st.markdown(
+                f"""
+                <div style="background:#f8fafc;border:1.5px solid #cbd5e1;border-radius:10px;padding:16px 20px;margin:10px 0 16px 0;">
+                  <div style="font-size:12px;font-weight:700;color:#475569;text-transform:uppercase;letter-spacing:0.6px;">
+                    {oa_badge}
+                  </div>
+                  <div style="font-size:19px;font-weight:700;color:#0f172a;margin:4px 0;">{sc_title}</div>
+                  <div style="font-size:13px;color:#334155;">
+                    <strong>Publisher:</strong> {pub_label} &nbsp;|&nbsp; <strong>Type:</strong> {src_type_label} &nbsp;|&nbsp;
+                    <strong>ISSN / ID:</strong> {issn_label} &nbsp;|&nbsp; <strong>Indexed Works:</strong> {works_cnt:,}
+                  </div>
+                  {btn_html}
+                </div>
+                """,
+                unsafe_allow_html=True
+            )
 
     EXPORT_COLS = [
         "title", "syllabus_section", "publisher_match", "publication_date", "year", "publisher", "venue",
@@ -1636,6 +1815,9 @@ if "portal_results" in st.session_state:
                 return
 
             modules = list(results[tier_key].keys())
+            if not modules:
+                st.info("Direct source link displayed above.")
+                return
             selected_mod = st.selectbox("Select Topic / Syllabus Module", options=modules, key=f"select_{tier_key}")
             mod_data = results[tier_key][selected_mod]
 
