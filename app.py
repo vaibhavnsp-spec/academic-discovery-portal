@@ -28,6 +28,8 @@ st.set_page_config(
 MODEL_ID = "gemini-3.5-flash-lite"
 CATALOG_FILE = "institute_catalog.json"
 SUBSCRIBERS_FILE = "student_subscribers.json"
+SUBSCRIBED_TIER_LIMIT = 50
+GENERAL_TIER_LIMIT = 25
 
 LEVEL_CONFIGS = {
     "All Levels (General)": {
@@ -589,7 +591,7 @@ def _fetch_chapters_with_transparent_fallback(
 
     return results[:per_page], exact_count, fallback_count
 
-def fetch_25_articles_and_25_chapters(
+def fetch_articles_and_chapters(
     search_query: str,
     student_level: str,
     tier: Literal["subscribed", "open_access", "whole_openalex"],
@@ -634,6 +636,7 @@ def fetch_25_articles_and_25_chapters(
     chap_stats = {"exact": 0, "fallback": 0}
 
     if tier == "subscribed":
+        target_limit = SUBSCRIBED_TIER_LIMIT
         if not source_ids and not issns:
             return [], [], chap_stats
         articles, chapters = [], []
@@ -641,18 +644,18 @@ def fetch_25_articles_and_25_chapters(
 
         if 0 < len(source_ids) <= 250:
             for i in range(0, len(source_ids), 50):
-                if len(articles) >= 25 and len(chapters) >= 25:
+                if len(articles) >= target_limit and len(chapters) >= target_limit:
                     break
                 sid_batch = source_ids[i:i+50]
                 sub_filter = f"primary_location.source.id:{'|'.join(sid_batch)}"
-                if len(articles) < 25:
-                    for item in _query_openalex(search_query, [article_types, sub_filter] + all_extra_filters, 25 - len(articles), mailto, sort_by=sort_by):
+                if len(articles) < target_limit:
+                    for item in _query_openalex(search_query, [article_types, sub_filter] + all_extra_filters, target_limit - len(articles), mailto, sort_by=sort_by):
                         if item["openalex_id"] not in seen_a:
                             item["publisher_match"] = "Verified Requested Publisher" if pub_filters else "Subscribed Holding"
                             seen_a.add(item["openalex_id"])
                             articles.append(item)
-                if len(chapters) < 25:
-                    for item in _query_openalex(search_query, [chapter_types, sub_filter] + all_extra_filters, 25 - len(chapters), mailto, sort_by=sort_by):
+                if len(chapters) < target_limit:
+                    for item in _query_openalex(search_query, [chapter_types, sub_filter] + all_extra_filters, target_limit - len(chapters), mailto, sort_by=sort_by):
                         if item["openalex_id"] not in seen_c:
                             item["publisher_match"] = "Subscribed Series / Source"
                             seen_c.add(item["openalex_id"])
@@ -662,8 +665,8 @@ def fetch_25_articles_and_25_chapters(
             source_id_set = set(source_ids)
             issn_set = {x.upper() for x in issns}
 
-            for pg in (1, 2):
-                if len(articles) >= 25:
+            for pg in (1, 2, 3, 4):
+                if len(articles) >= target_limit:
                     break
                 pool_a = _query_openalex(search_query, [article_types] + all_extra_filters, 200, mailto, page=pg, sort_by=sort_by)
                 if not pool_a:
@@ -673,11 +676,11 @@ def fetch_25_articles_and_25_chapters(
                         item["publisher_match"] = "Verified Requested Publisher" if pub_filters else "Subscribed Holding"
                         seen_a.add(item["openalex_id"])
                         articles.append(item)
-                        if len(articles) >= 25:
+                        if len(articles) >= target_limit:
                             break
 
-            for pg in (1, 2, 3):
-                if len(chapters) >= 25:
+            for pg in (1, 2, 3, 4):
+                if len(chapters) >= target_limit:
                     break
                 pool_c = _query_openalex(search_query, [chapter_types] + all_extra_filters, 200, mailto, page=pg, sort_by=sort_by)
                 if not pool_c:
@@ -687,27 +690,28 @@ def fetch_25_articles_and_25_chapters(
                         item["publisher_match"] = "Subscribed Series / Source"
                         seen_c.add(item["openalex_id"])
                         chapters.append(item)
-                        if len(chapters) >= 25:
+                        if len(chapters) >= target_limit:
                             break
 
-        chapters = chapters[:25]
+        chapters = chapters[:target_limit]
         chap_stats["exact"] = len(chapters)
         chap_stats["fallback"] = 0
-        return articles[:25], chapters, chap_stats
+        return articles[:target_limit], chapters, chap_stats
 
+    target_limit = GENERAL_TIER_LIMIT
     if tier == "open_access":
         if custom_filters:
             articles = _query_openalex(
-                search_query, [article_types, "is_oa:true"] + all_extra_filters, 25, mailto, sort_by=sort_by
+                search_query, [article_types, "is_oa:true"] + all_extra_filters, target_limit, mailto, sort_by=sort_by
             )
             for item in articles:
                 item["publisher_match"] = "Verified Requested Publisher" if pub_filters else "All Publishers"
         else:
             doaj_art = _query_openalex(
-                search_query, [article_types, "is_oa:true", "primary_location.source.is_in_doaj:true"] + all_extra_filters, 25, mailto, sort_by=sort_by
+                search_query, [article_types, "is_oa:true", "primary_location.source.is_in_doaj:true"] + all_extra_filters, target_limit, mailto, sort_by=sort_by
             )
             core_art = _query_openalex(
-                search_query, [article_types, "is_oa:true", "primary_location.source.is_core:true"] + all_extra_filters, 25, mailto, sort_by=sort_by
+                search_query, [article_types, "is_oa:true", "primary_location.source.is_core:true"] + all_extra_filters, target_limit, mailto, sort_by=sort_by
             )
             seen_a, articles = set(), []
             for item in doaj_art + core_art:
@@ -716,19 +720,19 @@ def fetch_25_articles_and_25_chapters(
                     seen_a.add(item["openalex_id"])
                     articles.append(item)
         chapters, ex_c, fb_c = _fetch_chapters_with_transparent_fallback(
-            search_query, [chapter_types, "is_oa:true"] + date_filters + custom_filters, pub_filters, pub_names_list, 25, mailto, sort_by=sort_by
+            search_query, [chapter_types, "is_oa:true"] + date_filters + custom_filters, pub_filters, pub_names_list, target_limit, mailto, sort_by=sort_by
         )
         chap_stats = {"exact": ex_c, "fallback": fb_c}
-        return articles[:25], chapters[:25], chap_stats
+        return articles[:target_limit], chapters[:target_limit], chap_stats
 
-    articles = _query_openalex(search_query, [article_types] + all_extra_filters, 25, mailto, sort_by=sort_by)
+    articles = _query_openalex(search_query, [article_types] + all_extra_filters, target_limit, mailto, sort_by=sort_by)
     for item in articles:
         item["publisher_match"] = "Verified Requested Publisher" if pub_filters else "All Publishers"
     chapters, ex_c, fb_c = _fetch_chapters_with_transparent_fallback(
-        search_query, [chapter_types] + date_filters + custom_filters, pub_filters, pub_names_list, 25, mailto, sort_by=sort_by
+        search_query, [chapter_types] + date_filters + custom_filters, pub_filters, pub_names_list, target_limit, mailto, sort_by=sort_by
     )
     chap_stats = {"exact": ex_c, "fallback": fb_c}
-    return articles[:25], chapters[:25], chap_stats
+    return articles[:target_limit], chapters[:target_limit], chap_stats
 
 def annotate_results_with_syllabus_sections(
     client,
@@ -1031,7 +1035,7 @@ def generate_course_weekly_digest_html(
     seen_ids = set()
 
     for m in mods[:5]:
-        s_arts, s_chaps, _ = fetch_25_articles_and_25_chapters(
+        s_arts, s_chaps, _ = fetch_articles_and_chapters(
             search_query=m["query"],
             student_level=student_level,
             tier="subscribed",
@@ -1047,7 +1051,7 @@ def generate_course_weekly_digest_html(
                 seen_ids.add(it["openalex_id"])
                 sub_picks.append(it)
 
-        o_arts, o_chaps, _ = fetch_25_articles_and_25_chapters(
+        o_arts, o_chaps, _ = fetch_articles_and_chapters(
             search_query=m["query"],
             student_level=student_level,
             tier="open_access",
@@ -1063,7 +1067,7 @@ def generate_course_weekly_digest_html(
                 seen_ids.add(it["openalex_id"])
                 oa_picks.append(it)
 
-        g_arts, g_chaps, _ = fetch_25_articles_and_25_chapters(
+        g_arts, g_chaps, _ = fetch_articles_and_chapters(
             search_query=m["query"],
             student_level=student_level,
             tier="whole_openalex",
@@ -1592,7 +1596,7 @@ if st.button("🚀 Discover Articles & Book Chapters", type="primary", use_conta
         pub_display_joined = " | ".join(resolved_pub_names)
         for mod_label, query_str in search_items:
             for tier_key in ["subscribed", "open_access", "whole_openalex"]:
-                arts, chaps, chap_stats = fetch_25_articles_and_25_chapters(
+                arts, chaps, chap_stats = fetch_articles_and_chapters(
                     search_query=query_str,
                     student_level=effective_level,
                     tier=tier_key,
@@ -1652,7 +1656,6 @@ if "portal_results" in st.session_state:
     has_subs = st.session_state["has_subs"]
     source_card = st.session_state.get("source_card_payload")
 
-    # Render single direct-access card when searching for a specific Journal or eBook
     if source_card:
         sc_title = source_card["title"]
         sc_meta = source_card.get("meta") or {}
@@ -1793,9 +1796,9 @@ if "portal_results" in st.session_state:
     )
 
     tab_sub, tab_oa, tab_all, tab_infographic = st.tabs([
-        "🏛️ 1. Subscribed Content (25 + 25)",
-        "🔓 2. Open Access Only (25 + 25)",
-        "🌐 3. Whole OpenAlex (25 + 25)",
+        f"🏛️ 1. Subscribed Content ({SUBSCRIBED_TIER_LIMIT} + {SUBSCRIBED_TIER_LIMIT})",
+        f"🔓 2. Open Access Only ({GENERAL_TIER_LIMIT} + {GENERAL_TIER_LIMIT})",
+        f"🌐 3. Whole OpenAlex ({GENERAL_TIER_LIMIT} + {GENERAL_TIER_LIMIT})",
         "🎨 4. Marketing Infographic Flyer (Clickable PDF & Email)"
     ])
 
@@ -1804,7 +1807,7 @@ if "portal_results" in st.session_state:
         "issn_l", "type", "authors", "citations", "is_oa", "doi", "url"
     ]
 
-    def render_tier_tab(tab_container, tier_key: str):
+    def render_tier_tab(tab_container, tier_key: str, tier_cap: int):
         with tab_container:
             if tier_key == "subscribed" and not has_subs:
                 st.warning(
@@ -1829,8 +1832,8 @@ if "portal_results" in st.session_state:
             st.caption(meta_line)
 
             sub_art_tab, sub_chap_tab = st.tabs([
-                f"📄 Top 25 Articles ({len(mod_data['articles'])} found)",
-                f"📚 Top 25 Book Chapters ({len(mod_data['chapters'])} found)"
+                f"📄 Top {tier_cap} Articles ({len(mod_data['articles'])} found)",
+                f"📚 Top {tier_cap} Book Chapters ({len(mod_data['chapters'])} found)"
             ])
 
             with sub_art_tab:
@@ -1874,9 +1877,9 @@ if "portal_results" in st.session_state:
                 else:
                     st.info("No book chapters matched this query under the current filter.")
 
-    render_tier_tab(tab_sub, "subscribed")
-    render_tier_tab(tab_oa, "open_access")
-    render_tier_tab(tab_all, "whole_openalex")
+    render_tier_tab(tab_sub, "subscribed", SUBSCRIBED_TIER_LIMIT)
+    render_tier_tab(tab_oa, "open_access", GENERAL_TIER_LIMIT)
+    render_tier_tab(tab_all, "whole_openalex", GENERAL_TIER_LIMIT)
 
     with tab_infographic:
         st.subheader("🎨 Generate Clickable Marketing & Librarian Infographic Bulletin")
