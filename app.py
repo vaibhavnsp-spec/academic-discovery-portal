@@ -283,6 +283,38 @@ def resolve_publisher_ids(publisher_names: List[str], mailto: str) -> Tuple[List
         unmatched.append(pub_name.strip())
     return resolved_ids, resolved_names, unmatched
 
+def resolve_author_entity(author_name: str, mailto: str) -> Tuple[str, str]:
+    oa_key = get_secret("OPENALEX_API_KEY", "")
+    try:
+        params = {"search": author_name.strip(), "per-page": 3, "mailto": mailto}
+        if oa_key:
+            params["api_key"] = oa_key
+        resp = requests.get("https://api.openalex.org/authors", params=params, timeout=15)
+        if resp.status_code == 200:
+            results = resp.json().get("results", [])
+            if results:
+                best = results[0]
+                return best.get("id", "").split("/")[-1], best.get("display_name", author_name.strip())
+    except Exception:
+        pass
+    return "", ""
+
+def resolve_source_entities(source_title: str, mailto: str) -> Tuple[List[str], str]:
+    oa_key = get_secret("OPENALEX_API_KEY", "")
+    try:
+        params = {"search": source_title.strip(), "per-page": 5, "mailto": mailto}
+        if oa_key:
+            params["api_key"] = oa_key
+        resp = requests.get("https://api.openalex.org/sources", params=params, timeout=15)
+        if resp.status_code == 200:
+            results = resp.json().get("results", [])
+            if results:
+                sids = [r.get("id", "").split("/")[-1] for r in results if r.get("id")]
+                return sids, results[0].get("display_name", source_title.strip())
+    except Exception:
+        pass
+    return [], ""
+
 def _query_openalex(
     search_query: str,
     filters: List[str],
@@ -292,14 +324,20 @@ def _query_openalex(
     sort_by: str = "relevance_score:desc"
 ) -> List[dict]:
     base_url = "https://api.openalex.org/works"
+    effective_sort = sort_by
+    if not search_query.strip() and effective_sort == "relevance_score:desc":
+        effective_sort = "cited_by_count:desc"
+
     params = {
-        "search": search_query,
         "filter": ",".join(filters),
-        "sort": sort_by,
+        "sort": effective_sort,
         "per-page": per_page,
         "page": page,
         "mailto": mailto
     }
+    if search_query.strip():
+        params["search"] = search_query.strip()
+
     oa_key = get_secret("OPENALEX_API_KEY", "")
     if oa_key:
         params["api_key"] = oa_key
@@ -466,16 +504,23 @@ def fetch_25_articles_and_25_chapters(
     from_date: str = "",
     to_date: str = "",
     publisher_ids: Optional[List[str]] = None,
-    publisher_names: Optional[List[str]] = None
+    publisher_names: Optional[List[str]] = None,
+    extra_openalex_filters: Optional[List[str]] = None,
+    bypass_level_restrictions: bool = False
 ) -> Tuple[List[dict], List[dict], dict]:
     lvl_cfg = LEVEL_CONFIGS.get(student_level, LEVEL_CONFIGS["All Levels (General)"])
-    article_types = lvl_cfg["article_types"]
-    chapter_types = lvl_cfg["chapter_types"]
-    sort_by = lvl_cfg["sort_by"]
-
-    effective_from = from_date
-    if not effective_from and lvl_cfg["default_lookback_days"] > 0:
-        effective_from = (datetime.date.today() - datetime.timedelta(days=lvl_cfg["default_lookback_days"])).isoformat()
+    if bypass_level_restrictions:
+        article_types = "type:article|review|preprint"
+        chapter_types = "type:book-chapter|book"
+        sort_by = "relevance_score:desc"
+        effective_from = from_date
+    else:
+        article_types = lvl_cfg["article_types"]
+        chapter_types = lvl_cfg["chapter_types"]
+        sort_by = lvl_cfg["sort_by"]
+        effective_from = from_date
+        if not effective_from and lvl_cfg["default_lookback_days"] > 0:
+            effective_from = (datetime.date.today() - datetime.timedelta(days=lvl_cfg["default_lookback_days"])).isoformat()
 
     date_filters = []
     if effective_from and re.match(r"^\d{4}-\d{2}-\d{2}$", effective_from):
@@ -487,7 +532,8 @@ def fetch_25_articles_and_25_chapters(
     if publisher_ids:
         pub_filters.append(f"primary_location.source.host_organization_lineage:{'|'.join(publisher_ids)}")
 
-    all_extra_filters = date_filters + pub_filters
+    custom_filters = extra_openalex_filters or []
+    all_extra_filters = date_filters + pub_filters + custom_filters
     pub_names_list = publisher_names or []
     chap_stats = {"exact": 0, "fallback": 0}
 
@@ -554,20 +600,27 @@ def fetch_25_articles_and_25_chapters(
         return articles[:25], chapters, chap_stats
 
     if tier == "open_access":
-        doaj_art = _query_openalex(
-            search_query, [article_types, "is_oa:true", "primary_location.source.is_in_doaj:true"] + all_extra_filters, 25, mailto, sort_by=sort_by
-        )
-        core_art = _query_openalex(
-            search_query, [article_types, "is_oa:true", "primary_location.source.is_core:true"] + all_extra_filters, 25, mailto, sort_by=sort_by
-        )
-        seen_a, articles = set(), []
-        for item in doaj_art + core_art:
-            if item["openalex_id"] not in seen_a:
+        if custom_filters:
+            articles = _query_openalex(
+                search_query, [article_types, "is_oa:true"] + all_extra_filters, 25, mailto, sort_by=sort_by
+            )
+            for item in articles:
                 item["publisher_match"] = "Verified Requested Publisher" if pub_filters else "All Publishers"
-                seen_a.add(item["openalex_id"])
-                articles.append(item)
+        else:
+            doaj_art = _query_openalex(
+                search_query, [article_types, "is_oa:true", "primary_location.source.is_in_doaj:true"] + all_extra_filters, 25, mailto, sort_by=sort_by
+            )
+            core_art = _query_openalex(
+                search_query, [article_types, "is_oa:true", "primary_location.source.is_core:true"] + all_extra_filters, 25, mailto, sort_by=sort_by
+            )
+            seen_a, articles = set(), []
+            for item in doaj_art + core_art:
+                if item["openalex_id"] not in seen_a:
+                    item["publisher_match"] = "Verified Requested Publisher" if pub_filters else "All Publishers"
+                    seen_a.add(item["openalex_id"])
+                    articles.append(item)
         chapters, ex_c, fb_c = _fetch_chapters_with_transparent_fallback(
-            search_query, [chapter_types, "is_oa:true"] + date_filters, pub_filters, pub_names_list, 25, mailto, sort_by=sort_by
+            search_query, [chapter_types, "is_oa:true"] + date_filters + custom_filters, pub_filters, pub_names_list, 25, mailto, sort_by=sort_by
         )
         chap_stats = {"exact": ex_c, "fallback": fb_c}
         return articles[:25], chapters[:25], chap_stats
@@ -576,7 +629,7 @@ def fetch_25_articles_and_25_chapters(
     for item in articles:
         item["publisher_match"] = "Verified Requested Publisher" if pub_filters else "All Publishers"
     chapters, ex_c, fb_c = _fetch_chapters_with_transparent_fallback(
-        search_query, [chapter_types] + date_filters, pub_filters, pub_names_list, 25, mailto, sort_by=sort_by
+        search_query, [chapter_types] + date_filters + custom_filters, pub_filters, pub_names_list, 25, mailto, sort_by=sort_by
     )
     chap_stats = {"exact": ex_c, "fallback": fb_c}
     return articles[:25], chapters[:25], chap_stats
@@ -1122,9 +1175,8 @@ with st.sidebar:
 
 st.title("🎓 Academic Curriculum & Discovery Portal")
 st.markdown(
-    "Ask any question in plain everyday language—including **date windows** (e.g., *'from last 2 years'*) or **one or multiple publishers** "
-    "(e.g., *'only from Elsevier and Springer'*)—to get results from **Subscribed Holdings**, **Open Access**, and **Global OpenAlex**, "
-    "automatically mapped to the exact **Syllabus / Curriculum Section**."
+    "Search by **plain everyday topic**, **Course Syllabus**, or direct **Bibliographic Lookup** (**DOI**, **Article/Chapter Title**, "
+    "**Journal / eBook Source Title**, or **Author Name**) across **Subscribed Holdings**, **Open Access**, and **Global OpenAlex**."
 )
 
 with st.expander("📬 Student Weekly Inbox Alert — Subscribe Your Course Syllabus to Your Email", expanded=False):
@@ -1175,7 +1227,20 @@ default_lvl_idx = level_options.index(url_level) if url_level in level_options e
 course_options = ["All Courses / General Search"] + sorted(list(catalog.get("courses", {}).keys()))
 default_crs_idx = course_options.index(url_course) if url_course in course_options else 0
 
-col_lvl, col_crs, col_time = st.columns([1.1, 1.3, 1.0])
+col_mode, col_lvl, col_crs, col_time = st.columns([1.25, 1.05, 1.25, 0.95])
+with col_mode:
+    search_mode = st.selectbox(
+        "Search Mode",
+        options=[
+            "Natural Language / Syllabus Topic",
+            "DOI Lookup",
+            "Article / Chapter Title",
+            "Journal / eBook Source Title",
+            "Author Name"
+        ],
+        index=0
+    )
+
 with col_lvl:
     student_level = st.selectbox(
         "Academic Level (Optional)",
@@ -1199,12 +1264,36 @@ with col_time:
 
 if selected_course != "All Courses / General Search" and default_portal_url:
     magic_share_url = build_magic_course_report_url(default_portal_url, selected_course, student_level)
-    st.info(f"🔗 **1-Click Student Magic Link for `{selected_course}`:** `{magic_share_url}` — Paste this link in any Gmail message to auto-generate a single-sheet report across all syllabus sections on click.")
+    st.info(f"🔗 **1-Click Student Magic Link for `{selected_course}`:** `{magic_share_url}` — Paste this link in any Gmail message to auto-generate a single-sheet Excel report across all syllabus sections on click.")
 
+mode_placeholders = {
+    "Natural Language / Syllabus Topic": (
+        "Ask your question or enter a topic in simple everyday language (leave blank to load full selected course modules):",
+        "e.g., I am a BTech 1st year student, give me content for lithium batteries from last 2 years from Elsevier and Springer only..."
+    ),
+    "DOI Lookup": (
+        "Enter DOI (e.g., 10.1038/s41586-023-06221-2 or https://doi.org/10.1016/...):",
+        "10.1038/s41586-023-06221-2"
+    ),
+    "Article / Chapter Title": (
+        "Enter exact or partial Article or Book Chapter Title:",
+        "e.g., Attention Is All You Need"
+    ),
+    "Journal / eBook Source Title": (
+        "Enter Journal Name, Book Series, or eBook Title (e.g., Nature, Science, Lecture Notes in Computer Science):",
+        "e.g., Journal of Biological Chemistry"
+    ),
+    "Author Name": (
+        "Enter Researcher / Author Full Name (e.g., Yoshua Bengio, C. N. R. Rao):",
+        "e.g., C. N. R. Rao"
+    )
+}
+
+box_label, box_placeholder = mode_placeholders[search_mode]
 layman_question = st.text_area(
-    "Ask your question or enter a topic in simple everyday language (leave blank to load full selected course modules):",
-    placeholder="e.g., I am a BTech 1st year student, give me content for lithium batteries from last 2 years from Elsevier and Springer only...",
-    height=95
+    box_label,
+    placeholder=box_placeholder,
+    height=90
 )
 
 should_auto_run = (
@@ -1217,14 +1306,19 @@ if st.button("🚀 Discover Articles & Book Chapters", type="primary", use_conta
     if should_auto_run:
         st.session_state["auto_ran_url_done"] = True
 
-    has_question = bool(layman_question and layman_question.strip())
+    raw_input = (layman_question or "").strip()
+    has_question = bool(raw_input)
     has_course = selected_course != "All Courses / General Search"
 
-    if not has_question and not has_course:
-        st.error("Please type a question/topic above, or select a specific Course from the dropdown.")
+    if search_mode != "Natural Language / Syllabus Topic" and not has_question:
+        st.error(f"Please enter a value for **{search_mode}** in the box above.")
         st.stop()
 
-    if has_question and not api_key:
+    if not has_question and not has_course:
+        st.error("Please type a query above, or select a specific Course from the dropdown.")
+        st.stop()
+
+    if search_mode == "Natural Language / Syllabus Topic" and has_question and not api_key:
         st.error("Gemini API Key is missing. Please configure GEMINI_API_KEY in Streamlit Secrets or the sidebar.")
         st.stop()
 
@@ -1249,10 +1343,48 @@ if st.button("🚀 Discover Articles & Book Chapters", type="primary", use_conta
     active_to_date = ""
     resolved_pub_ids = []
     resolved_pub_names = []
+    extra_biblio_filters = []
+    bypass_level = False
     effective_level = student_level
     level_prompt_guide = LEVEL_CONFIGS[effective_level]["prompt_guide"]
 
-    if has_question:
+    if search_mode == "DOI Lookup":
+        clean_doi = re.sub(r"^https?://(dx\.)?doi\.org/", "", raw_input, flags=re.IGNORECASE).strip()
+        result_title = f"DOI: {clean_doi}"
+        search_items = [(result_title, "")]
+        extra_biblio_filters = [f"doi:https://doi.org/{clean_doi}"]
+        bypass_level = True
+        summary_note = f"Direct exact-match lookup for DOI **`{clean_doi}`** across Subscribed Holdings, Open Access, and Global OpenAlex."
+
+    elif search_mode == "Article / Chapter Title":
+        clean_title_q = raw_input.replace(",", " ")
+        result_title = f"Title: {raw_input}"
+        search_items = [(result_title, "")]
+        extra_biblio_filters = [f"title.search:{clean_title_q}"]
+        bypass_level = True
+        summary_note = f"Direct title search matching **`{raw_input}`** across articles and book chapters."
+
+    elif search_mode == "Journal / eBook Source Title":
+        matched_sids, canonical_src = resolve_source_entities(raw_input, mailto)
+        if not matched_sids:
+            st.error(f"Could not find a journal or book source matching **'{raw_input}'** in OpenAlex.")
+            st.stop()
+        result_title = f"Source: {canonical_src}"
+        search_items = [(result_title, "")]
+        extra_biblio_filters = [f"primary_location.source.id:{'|'.join(matched_sids)}"]
+        summary_note = f"Showing top articles and book chapters published in **`{canonical_src}`** (OpenAlex Source IDs: `{', '.join(matched_sids)}`)."
+
+    elif search_mode == "Author Name":
+        auth_id, canonical_auth = resolve_author_entity(raw_input, mailto)
+        if not auth_id:
+            st.error(f"Could not find an author matching **'{raw_input}'** in OpenAlex.")
+            st.stop()
+        result_title = f"Author: {canonical_auth}"
+        search_items = [(result_title, "")]
+        extra_biblio_filters = [f"authorships.author.id:{auth_id}"]
+        summary_note = f"Showing scholarly articles and book chapters authored by **`{canonical_auth}`** (`{auth_id}`)."
+
+    elif has_question:
         with st.spinner("Interpreting topic, academic level, syllabus alignment, timeframe, and publishers with Gemini..."):
             client = genai.Client(api_key=api_key)
             course_context = ""
@@ -1269,7 +1401,7 @@ if st.button("🚀 Discover Articles & Book Chapters", type="primary", use_conta
             prompt = f"""
             Today's date is {today_str}.
             A student (selected dropdown level: {student_level}) asked this query in plain everyday language:
-            "{layman_question.strip()}"
+            "{raw_input}"
             {course_context}
 
             {level_prompt_guide}
@@ -1319,20 +1451,20 @@ if st.button("🚀 Discover Articles & Book Chapters", type="primary", use_conta
     lvl_profile = LEVEL_CONFIGS[effective_level]
     display_from = active_from_date or (
         (today_dt - datetime.timedelta(days=lvl_profile["default_lookback_days"])).isoformat()
-        if lvl_profile["default_lookback_days"] > 0 else ""
+        if (lvl_profile["default_lookback_days"] > 0 and not bypass_level) else ""
     )
 
-    filter_badges = [
-        f"🎓 **Level:** `{effective_level}`",
-        f"🧭 **Pedagogical Profile:** `{lvl_profile['badge_desc']}`"
-    ]
+    filter_badges = [f"🔎 **Mode:** `{search_mode}`"]
+    if not bypass_level:
+        filter_badges.append(f"🎓 **Level:** `{effective_level}`")
+        filter_badges.append(f"🧭 **Pedagogical Profile:** `{lvl_profile['badge_desc']}`")
     if display_from or active_to_date:
         filter_badges.append(f"📅 **Date Window:** `{display_from or 'Any'}` to `{active_to_date or today_str}`")
     if resolved_pub_names:
         pub_pairs = [f"{n} ({i})" for n, i in zip(resolved_pub_names, resolved_pub_ids)]
         filter_badges.append(f"🏢 **Publisher Filter:** `{' OR '.join(pub_pairs)}`")
 
-    banner_text = f"**Topic Identified:** {result_title}\n\n{summary_note}" if summary_note else f"Loaded Course: **{result_title}** ({len(search_items)} modules)"
+    banner_text = f"**Search Target:** {result_title}\n\n{summary_note}" if summary_note else f"Loaded Course: **{result_title}** ({len(search_items)} modules)"
     banner_text += "\n\n**Active Verification Filters:** " + "  |  ".join(filter_badges)
     st.success(banner_text)
 
@@ -1355,7 +1487,9 @@ if st.button("🚀 Discover Articles & Book Chapters", type="primary", use_conta
                 from_date=active_from_date,
                 to_date=active_to_date,
                 publisher_ids=resolved_pub_ids,
-                publisher_names=resolved_pub_names
+                publisher_names=resolved_pub_names,
+                extra_openalex_filters=extra_biblio_filters,
+                bypass_level_restrictions=bypass_level
             )
             if not has_question and has_course:
                 mod_meta = next((m for m in courses_dict.get(selected_course, []) if m["label"] == mod_label), None)
@@ -1364,8 +1498,8 @@ if st.button("🚀 Discover Articles & Book Chapters", type="primary", use_conta
                     item["syllabus_section"] = sec_label
 
             all_data[tier_key][mod_label] = {
-                "query": query_str,
-                "level_profile": f"{effective_level} ({lvl_profile['badge_desc']})",
+                "query": query_str or raw_input,
+                "level_profile": "Direct Bibliographic Lookup" if bypass_level else f"{effective_level} ({lvl_profile['badge_desc']})",
                 "from_date": display_from,
                 "to_date": active_to_date,
                 "publisher": pub_display_joined,
@@ -1472,66 +1606,19 @@ if "portal_results" in st.session_state:
             pd.DataFrame(rows).to_excel(writer, sheet_name=sheet_prefix, index=False)
 
     st.download_button(
-        label="📥 Download Single-Sheet & Full Curriculum Report (.xlsx)",
+        label="📥 Download Complete Verification & Curriculum Report (.xlsx)",
         data=excel_buffer.getvalue(),
         file_name=f"{re.sub(r'[^A-Za-z0-9]+', '_', result_title)}_Curriculum_Report.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary"
     )
 
-    tab_master, tab_sub, tab_oa, tab_all, tab_infographic = st.tabs([
-        "📊 0. Single-Sheet Master Report (All Sections)",
+    tab_sub, tab_oa, tab_all, tab_infographic = st.tabs([
         "🏛️ 1. Subscribed Content (25 + 25)",
         "🔓 2. Open Access Only (25 + 25)",
         "🌐 3. Whole OpenAlex (25 + 25)",
         "🎨 4. Marketing Infographic Flyer (Clickable PDF & Email)"
     ])
-
-    with tab_master:
-        st.subheader("📊 Unified Single-Sheet Curriculum Report (Articles & Book Chapters by Section)")
-        if not df_master.empty:
-            m_c1, m_c2, m_c3 = st.columns(3)
-            with m_c1:
-                sec_filter = st.multiselect(
-                    "Filter by Curriculum Section",
-                    options=sorted(df_master["Curriculum_Section"].unique()),
-                    default=sorted(df_master["Curriculum_Section"].unique()),
-                    key="master_sec_filter"
-                )
-            with m_c2:
-                src_filter = st.multiselect(
-                    "Filter by Access Source",
-                    options=sorted(df_master["Access_Source"].unique()),
-                    default=sorted(df_master["Access_Source"].unique()),
-                    key="master_src_filter"
-                )
-            with m_c3:
-                type_filter = st.multiselect(
-                    "Filter by Content Type",
-                    options=sorted(df_master["Content_Type"].unique()),
-                    default=sorted(df_master["Content_Type"].unique()),
-                    key="master_type_filter"
-                )
-            filtered_master = df_master[
-                df_master["Curriculum_Section"].isin(sec_filter)
-                & df_master["Access_Source"].isin(src_filter)
-                & df_master["Content_Type"].isin(type_filter)
-            ].copy()
-            filtered_master.index = range(1, len(filtered_master) + 1)
-            master_show_cols = [
-                "Curriculum_Section", "Access_Source", "Content_Type", "title",
-                "type", "citations", "publisher", "venue", "year", "authors", "is_oa", "doi", "url"
-            ]
-            st.dataframe(
-                filtered_master[master_show_cols],
-                column_config={
-                    "url": st.column_config.LinkColumn("Read / Link"),
-                    "doi": st.column_config.LinkColumn("DOI")
-                },
-                use_container_width=True
-            )
-        else:
-            st.info("No items retrieved for this report.")
 
     DISPLAY_COLS = [
         "title", "syllabus_section", "publisher_match", "publication_date", "year", "publisher", "venue",
@@ -1552,7 +1639,7 @@ if "portal_results" in st.session_state:
             selected_mod = st.selectbox("Select Topic / Syllabus Module", options=modules, key=f"select_{tier_key}")
             mod_data = results[tier_key][selected_mod]
 
-            meta_line = f"Academic Keywords: `{mod_data['query']}`  |  Level Profile: `{mod_data.get('level_profile', '')}`"
+            meta_line = f"Search Target: `{mod_data['query']}`  |  Level Profile: `{mod_data.get('level_profile', '')}`"
             if mod_data.get("from_date"):
                 meta_line += f"  |  From Date: `{mod_data['from_date']}`"
             if mod_data.get("publisher"):
