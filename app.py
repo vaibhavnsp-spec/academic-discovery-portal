@@ -59,7 +59,7 @@ LEVEL_CONFIGS = {
         "chapter_types": "type:book-chapter",
         "sort_by": "publication_date:desc",
         "default_lookback_days": 1095,
-        "badge_desc": "Frontier Primary Research & Preprints (Empirical Articles & Preprints Only | Last 3 Yrs | Latest First)",
+        "badge_desc": "Advanced & Frontier Research (Original Empirical Articles & Preprints Only | Last 3 Yrs | Latest First)",
         "prompt_guide": "Target granular empirical methods, state-of-the-art techniques, novel mechanisms, and specialized frontier research terms."
     }
 }
